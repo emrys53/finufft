@@ -4,6 +4,8 @@
 #include <finufft/simd.hpp>
 #include <finufft/utils.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <numeric>
 
@@ -41,8 +43,17 @@ FINUFFT_ALWAYS_INLINE void simd_arrayrange(int64_t n, const T *a, T *lo, T *hi) 
     vlo = xsimd::min(vlo, v);
     vhi = xsimd::max(vhi, v);
   }
+  // shortcut: clang 23 X86 backend mis-narrows an f64 VPERMV in xsimd reduce_min/max on
+  // 8-lane doubles, fixed by https://github.com/llvm/llvm-project/pull/238829 (unmerged);
+  // drop once no supported clang 23 lacks it
+#if defined(__clang__) && __clang_major__ == 23
+  const auto lbuf = xsimd_to_array(vlo), hbuf = xsimd_to_array(vhi);
+  *lo = *std::min_element(lbuf.begin(), lbuf.end());
+  *hi = *std::max_element(hbuf.begin(), hbuf.end());
+#else
   *lo = xsimd::reduce_min(vlo);
   *hi = xsimd::reduce_max(vhi);
+#endif
 }
 } // namespace finufft::spreadinterp
 
@@ -571,11 +582,13 @@ inline void bin_sort_singlethread_impl(std::vector<BIGINT> &ret, UBIGINT M, cons
   for (i = 0; i < simd_M; i += simd_size) {
     const auto bin       = compute_bins(i);
     const auto bin_array = to_array(bin);
+    FINUFFT_NO_VECTORIZE_ON_INTEL
     for (std::size_t j = 0; j < simd_size; ++j) {
       ret[counts[bin_array[j]]] = BIGINT(j + i);
       ++counts[bin_array[j]];
     }
   }
+  FINUFFT_NO_VECTORIZE_ON_INTEL
   for (; i < M; i++) {
     const auto bin   = compute_bin_scalar(i);
     ret[counts[bin]] = BIGINT(i);
@@ -726,11 +739,13 @@ inline void bin_sort_multithread_impl(std::vector<BIGINT> &ret, UBIGINT M, const
     for (i = chunk_start; i < chunk_simd; i += simd_size) {
       const auto bin       = compute_bins(i);
       const auto bin_array = to_array(bin);
+      FINUFFT_NO_VECTORIZE_ON_INTEL
       for (std::size_t j = 0; j < simd_size; ++j) {
         ret[my_counts[bin_array[j]]] = BIGINT(j + i);
         ++my_counts[bin_array[j]];
       }
     }
+    FINUFFT_NO_VECTORIZE_ON_INTEL
     for (; i < chunk_end; i++) {
       const auto bin      = compute_bin_scalar(i);
       ret[my_counts[bin]] = BIGINT(i);

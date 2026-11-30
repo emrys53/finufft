@@ -17,7 +17,7 @@
 %     isign if >=0, uses + sign in exponential, otherwise - sign.
 %     eps   relative precision requested (generally between 1e-15 and 1e-1)
 %     opts   optional struct with optional fields controlling the following:
-%     opts.debug:   0 (silent, default), 1 (timing breakdown), 2 (debug info).
+%     opts.debug:   0 (silent, default), 1 (plan-setup info), 2 (more, incl. shared-mem usage). No timing output.
 %     opts.upsampfac:   sigma.  0.0 (auto, default), or any value >1.0;
 %                       2.0 and 1.25 (low RAM, smaller FFT) are standard.
 %     opts.gpu_method:  0 (auto, default), 1 (GM or GM-sort), 2 (SM).
@@ -50,6 +50,7 @@ function c = cufinufft1d2(x,isign,eps,f,o)
 valid_setpts(true,2,1,x);
 o.floatprec=underlyingType(x);             % should be 'double' or 'single'
 [ms,n_transf]=size(f);                     % if f a col vec, n_transf=1, but...
+if ms==0 && n_transf==0, n_transf=1; end   % allow f 0*0 to return empty
 if ms==1, ms=n_transf; n_transf=1; end     % allow a single row vec as valid f
 p = cufinufft_plan(2,ms,isign,n_transf,eps,o);
 p.setpts(x);

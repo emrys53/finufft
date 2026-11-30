@@ -8,7 +8,6 @@
 
 #include <cassert>
 
-#include <finufft/heuristics.hpp>
 #include <finufft/plan.hpp>
 #include <finufft/spreadinterp.hpp>
 #include <finufft/utils.hpp>
@@ -16,94 +15,47 @@
 
 // ---------- local helpers for setpts: --------
 
-// Checks that the chosen upsampfac (sigma) is large enough to reach the
-// requested tol, now that the upsampled grid length nfdim is known. Larger
-// sigma lowers the kernel-aliasing error but cannot beat the rounding floor
-// eps_round ~ eps_mach*gridlen. So two failure modes are reported:
-//   - tol below the rounding floor: unachievable at any sigma;
-//   - sigma below the sigma_min needed for tol: suggest a higher upsampfac.
-// sigma_min and the suggestion are capped at MAX_CHECK_SIGMA (see constants.h).
-// This validates achievability only; it does not touch the Horner kernel
-// polynomial (that is fit in precompute_horner_coeffs). Throws
-// FINUFFT_ERR_EPS_TOO_SMALL unless opts.allow_eps_too_small downgrades to warn.
-template<typename TF> void FINUFFT_PLAN_T<TF>::check_sigma() {
+// Throws FINUFFT_ERR_TOL_TOO_SMALL if tol < rounding_error(), the NUDFT problem
+// condition-number based lower bound on error, or if upsampfac is below
+// min_sigma_for_aliasing_error or min_sigma_for_deconv_error at the plan ns.
+// (Or, if opts.allow_tol_too_small true, it warns instead).
+template<typename TF> void FINUFFT_PLAN_T<TF>::check_sigma(double mode_diagonal) {
+  using namespace finufft::common;
+  using namespace finufft::kernel;
   constexpr double eps_mach = std::numeric_limits<TF>::epsilon();
-  const double gridlen = *std::max_element(m.nfdim.begin(), m.nfdim.begin() + dim);
-  const double sigma_min = finufft::common::lowest_sigma(
-      (double)m.tol, dim, m.spopts.nspread, eps_mach, gridlen);
-  const double eps_round = 0.48 * eps_mach * gridlen;
-  // "unachievable" only when tol falls below the rounding floor by the same margin
-  // at which the lowest_sigma polynomial itself gives up (its r = tol/eps_round <= 0.5
-  // branch). Merely reaching the floor (0.5*eps_round < tol <= eps_round) still
-  // delivers ~tol accuracy on small/dense grids, so let it proceed rather than
-  // over-reporting; the polynomial (sigma_min) governs the remaining suggest case.
-  const bool unachievable = (double)m.tol <= 0.5 * eps_round;
-  if (!unachievable && sigma_min <= m.spopts.upsampfac) return; // fine
-  const double suggest = std::min(sigma_min, finufft::common::MAX_CHECK_SIGMA);
-  const bool do_throw = !opts.allow_eps_too_small; // opt-in wins
-  // an error always speaks; the warning obeys opts.showwarn, as every other warning does
+  const double tol = m.tol, sigma = m.spopts.upsampfac;
+  const int ns           = m.spopts.nspread;
+  const double eps_round = rounding_error(eps_mach, mode_diagonal); // cond-num based
+  const bool below_floor = (tol < eps_round);
+  const double sigma_min = std::max(min_sigma_for_aliasing_error(tol, dim, type, ns),
+                                    min_sigma_for_deconv_error(tol, dim, ns, eps_mach));
+  if (!below_floor && sigma >= sigma_min) return;
+  const bool do_throw = !opts.allow_tol_too_small; // opt-in wins
+  // an error always speaks; the warning obeys opts.showwarn
   if (!do_throw && !opts.showwarn) return;
-  fprintf(stderr, "%s %s: upsampfac=%.3g too low for tol=%.3g; %s\n", __func__,
-          do_throw ? "error" : "warning", m.spopts.upsampfac, (double)m.tol,
-          unachievable
-              ? "rounding floor dominates (eps_round ~= tol); no upsampfac helps"
-              : (opts.allow_eps_too_small ? "suggest upsampfac>=" : "need upsampfac>="));
-  if (!unachievable) fprintf(stderr, "  (%.3g)\n", suggest);
-  if (do_throw) throw finufft::exception(FINUFFT_ERR_EPS_TOO_SMALL);
+  const char *level = do_throw ? "error" : "warning";
+  if (below_floor)
+    fprintf(stderr, "%s %s: tol=%.3g is below cond#-limited achievable error %.2g\n",
+            __func__, level, tol, eps_round);
+  else
+    fprintf(stderr, "%s %s: upsampfac=%.3g at ns=%d cannot meet tol=%.3g; needs %.3g\n",
+            __func__, level, sigma, ns, tol, sigma_min);
+  if (do_throw) throw finufft::exception(FINUFFT_ERR_TOL_TOO_SMALL);
 }
-
-// Density-aware upsampfac for types 1/2 (model in finufft/heuristics.hpp).
-template<typename TF> double FINUFFT_PLAN_T<TF>::best_upsampfac() const {
-  const std::array<double, 3> nmodes{(double)mstu[0], (double)mstu[1], (double)mstu[2]};
-  return finufft::heuristics::best_type12<TF>((double)m.tol, dim, type, opts.nthreads,
-                                              nmodes.data(), (double)m.nj)
-      .sigma;
-}
-
-// Complexity-based upsampfac (sigma3) for type 3 (model in finufft/heuristics.hpp).
-// X,S are the per-dim source/target interval half-widths from arraywidcen.
-template<typename TF>
-double FINUFFT_PLAN_T<TF>::best_upsampfac_type3(const TF *X, const TF *S,
-                                                BIGINT nk) const {
-  std::array<double, 3> Xh{}, Sh{};
-  for (int idim = 0; idim < dim; ++idim) {
-    Xh[idim] = (double)X[idim];
-    Sh[idim] = (double)S[idim];
-  }
-  return finufft::heuristics::best_type3<TF>(
-      (double)m.tol, dim, opts.nthreads, (double)m.nj, Xh.data(), Sh.data(), (double)nk);
-}
-
-// ---------- local math routines for type-3 setpts: --------
 
 template<typename TF>
 void FINUFFT_PLAN_T<TF>::set_nhg_type3(int idim, TF S, TF X)
-/* sets nfdim[idim], t3P.h[idim], and t3P.gam[idim], for type 3 only.
-   Inputs:
-   idim - which dimension (0,1,2)
-   X and S are the xj and sk interval half-widths respectively.
-   Reads opts and spopts from the plan.
-   Outputs written to plan members:
-   nfdim[idim] - size of upsampled grid for this dimension.
-   t3P.h[idim] - grid spacing = 2pi/nf
-   t3P.gam[idim] - x rescale factor, ie x'_j = x_j/gam (modulo shifts).
-   Barnett 2/13/17. Caught inf/nan 3/14/17. io int types changed 3/28/17
-   New logic 6/12/17
-   Previous args (opts, spopts) are now plan members; outputs (nf, h, gam) are
-   written directly to plan members nfdim, t3P.h, t3P.gam.
-   Converted to class member, Barbone 2/24/26.
-   Body delegated to the shared finufft::common::nhg_type3, Barbone 6/26.
-*/
+// Sets fine grid params in a single dimension (idim) of plan, for type-3 transform.
+// Docs now in finufft::common::nhg_type3, where the code body moved, Barbone 6/26.
 {
   const auto [nf, h, gam] =
       finufft::common::nhg_type3(opts.upsampfac, X, S, m.spopts.nspread, MAX_NF);
-  m.nfdim[idim] = nf;
-  m.t3P.h[idim] = TF(h);   // upsampled grid spacing
+  m.nfdim[idim]   = nf;      // fine grid size
+  m.t3P.h[idim]   = TF(h);   // upsampled (fine) grid spacing h
   m.t3P.gam[idim] = TF(gam); // x rescale factor, ie x'_j = x_j/gam (modulo shifts)
 }
 
 // --------- setpts user guru interface driver ----------
-
 template<typename TF>
 int FINUFFT_PLAN_T<TF>::setpts(BIGINT nj, const TF *xj, const TF *yj, const TF *zj,
                                BIGINT nk, const TF *s, const TF *t, const TF *u) {
@@ -125,25 +77,30 @@ int FINUFFT_PLAN_T<TF>::setpts(BIGINT nj, const TF *xj, const TF *yj, const TF *
 
   if (type != 3) { // ------------------ TYPE 1,2 SETPTS -------------------
                    // (all we can do is check and maybe bin-sort the NU pts)
-    // If upsampfac is not locked by user (auto mode), choose or update it now
-    // based on the actual density nj/N(). Re-plan if density changed significantly.
+    // If upsampfac is not locked by user (auto mode), choose or update it now.
     if (!upsamp_locked) {
-      double density   = double(nj) / double(N());
-      double upsampfac = best_upsampfac();
+      double upsampfac = best_sigma_for_tol(
+          type, {(double)mstu[0], (double)mstu[1], (double)mstu[2]}, false);
+      // no sigma meets tol: plan at the widest sigma, check_sigma reports it
+      if (!std::isfinite(upsampfac)) upsampfac = finufft::common::MAX_AUTO_UPSAMPFAC;
       // Re-plan if this is the first call (upsampfac==0) or if upsampfac changed
       if (upsampfac != opts.upsampfac) {
         opts.upsampfac = upsampfac;
         if (opts.debug)
-          printf("[setpts] selected best upsampfac=%.3g (density=%.3g, nj=%lld)\n",
-                 opts.upsampfac, density, (long long)nj);
+          printf("[setpts] selected best upsampfac=%.3g (nj=%lld)\n", opts.upsampfac,
+                 (long long)nj);
         setup_spreadinterp(); // throws on error
         precompute_horner_coeffs();
-        // Perform the planning steps (first call or re-plan due to density change).
+        // Perform the planning steps (first call or re-plan on a new upsampfac).
         init_grid_kerFT_FFT();       // throws on error
       }
     }
 
-    check_sigma(); // throws if upsampfac too low for tol (nfdim now known)
+    double mode_diagonal = 0.0;
+    for (int idim = 0; idim < dim; ++idim)
+      mode_diagonal += (double)mstu[idim] * mstu[idim];
+    // Throws FINUFFT_ERR_TOL_TOO_SMALL if tol is not achievable
+    check_sigma(std::sqrt(mode_diagonal));
 
     m.XYZ   = {xj, yj, zj}; // plan must keep pointers to user's fixed NU pts
     // Invariant: m.padded_ns must equal the runtime mirror of
@@ -176,29 +133,37 @@ int FINUFFT_PLAN_T<TF>::setpts(BIGINT nj, const TF *xj, const TF *yj, const TF *
     m.STU = {s, t, u};
 
     // pick x, s interval half-widths & shifts/centers (all sigma-independent, so
-    // computed before choosing the upsampfac that best_upsampfac_type3 needs)...
+    // computed before choosing the upsampfac)...
     std::array<TF, 3> S = {0, 0, 0};
     if (opts.debug) printf("\tM=%lld N=%lld\n", (long long)nj, (long long)nk);
     for (int idim = 0; idim < dim; ++idim) {
-      arraywidcen(nj, XYZ_in[idim], &(m.t3P.X[idim]), &(m.t3P.C[idim]));
-      arraywidcen(nk, STU_in[idim], &S[idim], &(m.t3P.D[idim]));
+      // special treatment of nj==0/nk==0, because arraywidcen doesn't work in that case
+      if (nj>0)
+        arraywidcen(nj, XYZ_in[idim], &(m.t3P.X[idim]), &(m.t3P.C[idim]));
+      else
+        m.t3P.X[idim] = m.t3P.C[idim] = 0;
+      if (nk>0)
+        arraywidcen(nk, STU_in[idim], &S[idim], &(m.t3P.D[idim]));
+      else
+        S[idim] = m.t3P.D[idim] = 0;
     }
 
     // For type 3 with deferred upsampfac (not locked by user), pick & persist
-    // sigma3 now via the complexity model (outer type-3 spread + inner type-2 cost,
-    // using the interval half-widths X,S just computed) so the subsequent
-    // set_nhg_type3 / inner-t2 plan steps inherit a near-optimal grid.
+    // sigma3 now, so set_nhg_type3 and the inner t2 plan use it.
     if (!upsamp_locked) {
-      double upsampfac = best_upsampfac_type3(m.t3P.X.data(), S.data(), nk);
+      double upsampfac =
+          best_sigma_for_tol(type, {(double)S[0], (double)S[1], (double)S[2]}, false);
+      // no sigma meets tol: plan at the widest sigma
+      if (!std::isfinite(upsampfac)) upsampfac = finufft::common::MAX_AUTO_UPSAMPFAC;
       if (upsampfac != opts.upsampfac) {
         opts.upsampfac = upsampfac;
-        if (opts.debug > 1)
-          printf("[setpts t3] selected upsampfac=%.2f (cost model; persisted)\n",
-                 opts.upsampfac);
+        if (opts.debug)
+          printf("[setpts t3] selected upsampfac=%.2f (persisted)\n", opts.upsampfac);
         setup_spreadinterp(); // throws on error
         precompute_horner_coeffs();
       }
     }
+    // A user-locked type-3 upsampfac is used as given: type 3 has no check_sigma.
 
     // ...then # fine grid pts (nf) per dim, now that sigma3 (and hence ns) is fixed.
     for (int idim = 0; idim < dim; ++idim) {
@@ -300,8 +265,7 @@ int FINUFFT_PLAN_T<TF>::setpts(BIGINT nj, const TF *xj, const TF *yj, const TF *
     t2opts.spread_debug = std::max(0, opts.spread_debug - 1);
     t2opts.showwarn     = 0;                              // so don't see warnings 2x
     if (!upsamp_locked)
-      t2opts.upsampfac = 0.0; // if the upsampfac was auto, let inner
-                              // t2 pick it again (from density=nj/Nf)
+      t2opts.upsampfac = 0.0; // if the upsampfac was auto, let inner t2 pick it again
     // (...could vary other t2opts here?)
     // MR: temporary hack, until we have figured out the C++ interface.
     FINUFFT_PLAN_T<TF> *tmpplan;

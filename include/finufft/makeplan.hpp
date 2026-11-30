@@ -75,32 +75,37 @@ void FINUFFT_PLAN_T<TF>::onedim_fseries_kernel(BIGINT nf,
   // # quadr nodes in z (from 0 to J/2; reflections will be added)...
   int q = (int)(2 + 3.0 * J2); // not sure why so large? (NB cannot exceed MAX_NQUAD)
   TF f[MAX_NQUAD];
-  double z[2 * MAX_NQUAD], w[2 * MAX_NQUAD];
-  gaussquad(2 * q, z, w);       // only half the nodes used, eg on (0,1)
+  double zq[2 * MAX_NQUAD], wq[2 * MAX_NQUAD];
+  gaussquad(2 * q, zq, wq); // only half the nodes used, eg on (0,1)
+  const std::complex<TF> I(0, 1);
+  TF z[MAX_NQUAD];
   std::complex<TF> a[MAX_NQUAD];
   for (int n = 0; n < q; ++n) { // set up nodes z_n and vals f_n
-    z[n] *= J2;                 // rescale nodes
+    z[n] = J2 * TF(zq[n]);      // rescale nodes
                                 // vals & quadr weighs
-    f[n] = J2 * (TF)w[n] * evaluate_kernel_runtime(TF(z[n]));
+    f[n] = J2 * TF(wq[n]) * evaluate_kernel_runtime(z[n]);
     // phase winding rates
-    a[n] = -std::exp(2 * PI * std::complex<double>(0, 1) * z[n] / double(nf));
+    a[n] = -std::exp(TF(2 * PI) * I * z[n] / TF(nf));
   }
-  BIGINT nout = nf / 2 + 1; // how many values we're writing to
-  int nt      = std::min(nout, (BIGINT)m.spopts.nthreads); // how many chunks
-  std::vector<BIGINT> brk(nt + 1); // start indices for each thread
-  for (int t = 0; t <= nt; ++t)    // split nout mode indices btw threads
-    brk[t] = (BIGINT)(0.5 + nout * t / (double)nt);
-#pragma omp parallel num_threads(nt)
-  {                                                // each thread gets own chunk to do
-    int t = MY_OMP_GET_THREAD_NUM();
-    std::complex<TF> aj[MAX_NQUAD];                // phase rotator for this thread
+  // Fixed blocks of outputs. Each block starts from the direct phase
+  // a[n]^jstart = (-1)^jstart * exp(2 pi i z[n] jstart / nf), so the table does not
+  // depend on the thread count and the recurrence runs at most FSERIES_BLOCK steps.
+  constexpr BIGINT FSERIES_BLOCK = 64;
+  const BIGINT nout              = nf / 2 + 1; // how many values we're writing to
+  const BIGINT nblocks           = (nout + FSERIES_BLOCK - 1) / FSERIES_BLOCK;
+#pragma omp parallel for num_threads(m.spopts.nthreads) schedule(static)
+  for (BIGINT block = 0; block < nblocks; ++block) {
+    const BIGINT jstart = block * FSERIES_BLOCK;
+    const BIGINT jend   = std::min(nout, jstart + FSERIES_BLOCK);
+    const TF sign       = (jstart % 2) ? -1 : 1;
+    std::complex<TF> aj[MAX_NQUAD]; // phase rotator for this block
     for (int n = 0; n < q; ++n)
-      aj[n] = std::pow(a[n], (TF)brk[t]);          // init phase factors for chunk
-    for (BIGINT j = brk[t]; j < brk[t + 1]; ++j) { // loop along output array
-      TF x = 0.0;                                  // accumulator for answer at this j
+      aj[n] = sign * std::exp(TF(2 * PI) * I * z[n] * TF(jstart) / TF(nf));
+    for (BIGINT j = jstart; j < jend; ++j) { // loop along output array
+      TF x = 0.0;                            // accumulator for answer at this j
       for (int n = 0; n < q; ++n) {
-        x += f[n] * 2 * std::real(aj[n]);          // include the negative freq
-        aj[n] *= a[n];                             // wind the phases
+        x += f[n] * 2 * std::real(aj[n]);    // include the negative freq
+        aj[n] *= a[n];                       // wind the phases
       }
       fwkerhalf[j] = x;
     }
@@ -121,8 +126,8 @@ template<typename TF> void FINUFFT_PLAN_T<TF>::setup_spreadinterp() {
     See finufft_common/spread_opts.h for docs on all spopts fields.
     Note that spopts.spread_direction is not set.
     Throws on error (see codes in finufft_errors.h), including
-    FINUFFT_ERR_EPS_TOO_SMALL if requested eps (tol) is below machine epsilon,
-    unless opts.allow_eps_too_small requests clamp-and-proceed behavior.
+    FINUFFT_ERR_TOL_TOO_SMALL if requested eps (tol) is below machine epsilon,
+    unless opts.allow_tol_too_small requests clamp-and-proceed behavior.
     Barbone (Dec/25): ensure legacy kereval/kerpad user opts are treated as no-ops.
     1/8/26: Barnett redo (merges setup_spreader & setup_spreader_for_nufft of 2017).
     Barbone (3/4/26): eps-too-small is now a hard error (throw), not a warning.
@@ -140,51 +145,43 @@ template<typename TF> void FINUFFT_PLAN_T<TF>::setup_spreadinterp() {
     throw finufft::exception(FINUFFT_ERR_UPSAMPFAC_TOO_SMALL);
   }
   if (opts.showwarn && !opts.spreadinterponly &&
-      (m.spopts.upsampfac < 1.15 || m.spopts.upsampfac > 3.0))
+      (m.spopts.upsampfac < MIN_USEFUL_UPSAMPFAC ||
+       m.spopts.upsampfac > MAX_USEFUL_UPSAMPFAC))
     fprintf(stderr,
-            "%s warning: upsampfac=%.3g outside [1.15, 3.0] is unlikely to provide "
+            "%s warning: upsampfac=%.3g outside [%.2f, %.1f] is unlikely to provide "
             "benefit and may break the library;\n",
-            __func__, m.spopts.upsampfac);
+            __func__, m.spopts.upsampfac, MIN_USEFUL_UPSAMPFAC, MAX_USEFUL_UPSAMPFAC);
 
   // crucial: where the default kerformula is set ....*    see kernel.{h,cpp}
   m.spopts.kerformula = (opts.spread_kerformula == 0) ? 8 : opts.spread_kerformula;
 
   constexpr TF EPSILON = std::numeric_limits<TF>::epsilon(); // 2.2e-16 or 1.2e-7
   if (m.tol < EPSILON) { // unfeasible request: no hope of beating eps_mach...
-    if (opts.allow_eps_too_small) {
+    if (opts.allow_tol_too_small) {
       m.tol = EPSILON;
     } else {
       fprintf(stderr, "%s error: requested tol=%.3g is below eps_mach=%.3g.\n", __func__,
               (double)m.tol, (double)EPSILON);
-      throw finufft::exception(FINUFFT_ERR_EPS_TOO_SMALL);
+      throw finufft::exception(FINUFFT_ERR_TOL_TOO_SMALL);
     }
   }
 
   // choose nspread and set it in spopts. The width actually used comes from the shared
-  // clamp_kernel_ns() (kernel.h); here we additionally report/throw when the requested
-  // tol is infeasible, and warn when the float guard narrows the kernel.
-  const int ns_theory = theoretical_kernel_ns((double)m.tol, dim, type, m.spopts);
+  // clamp_kernel_ns() (kernel.h); check_sigma tests the error at that ns.
+  const int ns_theory =
+      theoretical_kernel_ns((double)m.tol, dim, type, m.spopts.upsampfac);
   // per-precision cap: float spreadinterp is only instantiated up to
   // MAX_NSPREAD<TF> (see constants.h, issue #827)
   constexpr int max_ns = MAX_NSPREAD<TF>;
-  if (ns_theory > max_ns && !opts.allow_eps_too_small) {
-    fprintf(stderr,
-            "%s error: at upsampfac=%.3g, tol=%.3g would need kernel "
-            "width ns=%d, exceeding max %d.\n",
-            __func__, m.spopts.upsampfac, (double)m.tol, ns_theory, max_ns);
-    throw finufft::exception(FINUFFT_ERR_EPS_TOO_SMALL);
-  }
-  // catastrophic-cancellation guard narrows float below FLOAT_CC_UPSAMPFAC_LIMIT to
-  // FLOAT_MAX_NS_CC (both in constants.h; the clamp is in clamp_kernel_ns; warn here
-  // when it actually bites)...
-  const bool singleprec = std::is_same_v<TF, float>;
-  if (opts.showwarn && singleprec && m.spopts.upsampfac < FLOAT_CC_UPSAMPFAC_LIMIT &&
-      std::min(ns_theory, max_ns) > FLOAT_MAX_NS_CC)
+  const int ns =
+      clamp_kernel_ns(ns_theory, m.spopts.upsampfac, dim, std::is_same_v<TF, float>);
+  // only the float catastrophic-cancellation guard in clamp_kernel_ns narrows ns
+  // below min(ns_theory, max_ns); warn when it bites.
+  if (opts.showwarn && ns < std::min(ns_theory, max_ns))
     fprintf(stderr,
             "%s warning: ns reducing from %d to %d to prevent r_{dyn}-related"
             "catastrophic cancellation.\n",
-            __func__, std::min(ns_theory, max_ns), FLOAT_MAX_NS_CC);
-  const int ns = clamp_kernel_ns<TF>(ns_theory, m.spopts.upsampfac);
+            __func__, std::min(ns_theory, max_ns), ns);
   m.spopts.nspread = ns;
   set_kernel_shape_given_ns(m.spopts, opts.debug); // selects kernel params in spopts
   if (opts.debug || m.spopts.debug)
@@ -384,10 +381,10 @@ FINUFFT_PLAN_T<TF>::FINUFFT_PLAN_T(int type_, int dim_, const BIGINT *n_modes, i
     // However, we can still reject or clamp unachievable tiny tolerances now.
     const TF eps_mach = std::numeric_limits<TF>::epsilon();
     if (m.tol < eps_mach) {
-      if (opts.allow_eps_too_small) {
+      if (opts.allow_tol_too_small) {
         m.tol = eps_mach;
       } else
-        throw finufft::exception(FINUFFT_ERR_EPS_TOO_SMALL);
+        throw finufft::exception(FINUFFT_ERR_TOL_TOO_SMALL);
     }
   }
 

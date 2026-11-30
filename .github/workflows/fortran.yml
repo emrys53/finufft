@@ -9,6 +9,7 @@ on:
   push:
     tags:
       - 'v*'
+  pull_request:
   # Manual trigger (with an optional deploy toggle)
   workflow_dispatch:
     inputs:
@@ -23,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-24.04, macos-14, windows-2022 ]
+        os: [ ubuntu-24.04, macos-15, macos-26, windows-2022 ]
 
     env:
       CTEST_OUTPUT_ON_FAILURE: "1"
@@ -38,7 +39,7 @@ jobs:
         uses: fortran-lang/setup-fortran@v1
         with:
           compiler: gcc
-          version: 15
+          version: 16
 
         # CMake + Ninja (uniform across OSes)
       - name: Setup CMake & Ninja

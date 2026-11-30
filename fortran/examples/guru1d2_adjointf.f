@@ -32,6 +32,8 @@ c     to pass null pointers to unused arguments...
 
 c     this is what you use as the "opaque" ptr to ptr to finufft_plan...
       integer*8 plan
+c     this is how you create the options struct in fortran...
+      type(finufft_opts) opts
 c     or this is if you want default opts, make a null pointer...
       type(finufft_opts), pointer :: defopts => null()
 
@@ -39,7 +41,7 @@ c     or this is if you want default opts, make a null pointer...
 c     how many nonuniform pts
       M = 1000000
 c     how many modes
-      N = 30000
+      N = 100000
 
       allocate(fk(N))
       allocate(xj(M))
@@ -62,12 +64,19 @@ c     mandatory parameters to FINUFFT guru interface...
       n_modes(1) = N
 c     (note since dim=1, unused entries on n_modes are never read)
       call system_clock(t1)
-c     use default options
+c     plan with opt to allow the tol at this N (in FP32 error model)
+      call finufft_default_opts(opts)
+      opts%allow_tol_too_small=1
       call finufftf_makeplan(ttype,dim,n_modes,iflag,ntrans,
-     $     tol,plan,defopts,ier)
+     $     tol,plan,opts,ier)
+      if (ier.ne.0) then
+         print *,'makeplan failed! ier=',ier
+         stop 1
+      endif
 c     note for ttype 1 or 2, arguments 6-9 ignored...
       call finufftf_setpts(plan,M,xj,dummy,dummy,dummy,
      $     dummy,dummy,dummy,ier)
+      if (ier.ne.0) stop 1
 c     Do the adjoint of planned transform:
 c     reads fk (mode coeffs), writes cj (strengths) and ier (status)
       call finufftf_execute_adjoint(plan,cj,fk,ier)
@@ -77,6 +86,7 @@ c     reads fk (mode coeffs), writes cj (strengths) and ier (status)
          print '("done in ",f6.3," sec, ",e10.2," NU pts/s")',t,M/t
       else
          print *,'failed! ier=',ier
+         stop 1
       endif
       call finufftf_destroy(plan,ier)
 
@@ -95,8 +105,9 @@ c     compute inf norm of fk coeffs for use in rel err
          fmax = max(fmax,cabs(fk(k)))
       enddo
       ktestindex = ktest + N/2 + 1
-      print '("rel err for mode k=",i10," is ",e10.2)',ktest,
-     $     cabs(fk(ktestindex)-fktest)/fmax
+      err = cabs(fk(ktestindex)-fktest)/fmax
+      print '("rel err for mode k=",i10," is ",e10.2)',ktest,err
+      if (.not.(err.le.10*tol)) stop 1
 
       stop
       end

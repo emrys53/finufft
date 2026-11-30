@@ -1,8 +1,8 @@
 [build-system]
 requires = [
-    "scikit-build-core >= 0.4.3",
+    "scikit-build-core >= 0.5.0",
     "cmake >= 3.25",
-    "ninja >= 1.9.0",
+    "ninja >= 1.10.2",
 ]
 build-backend = "scikit_build_core.build"
 
@@ -59,7 +59,7 @@ sdist.exclude = [".*",
                  "fortran",
                  "Jenkinsfile",
                  "lib*",
-                 "make*",
+                 "/make*", # root Makefile & make.inc.*; unanchored hits include/finufft/makeplan.hpp
                  "matlab",
                  "perftest",
                  "test",

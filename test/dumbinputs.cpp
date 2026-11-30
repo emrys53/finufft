@@ -89,15 +89,15 @@ int main() {
   // 111111111111111111111111111111111111111111111111111111111111111111111111
   printf("1D dumb cases.\n");
   int ier = FINUFFT1D1(M, x, c, +1, 0, N, F, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("1d1 tol=0:\twrong err code %d\n", ier);
     return 1;
   }
   finufft_opts opts_allow        = opts;
-  opts_allow.allow_eps_too_small = 1;
+  opts_allow.allow_tol_too_small = 1;
   ier                            = FINUFFT1D1(M, x, c, +1, 0, N, F, &opts_allow);
   if (ier != 0) {
-    printf("1d1 tol=0 allow_eps_too_small:\twrong err code %d\n", ier);
+    printf("1d1 tol=0 allow_tol_too_small:\twrong err code %d\n", ier);
     return 1;
   }
   ier = FINUFFT1D1(M, x, c, +1, acc, 0, F, &opts);
@@ -125,7 +125,7 @@ int main() {
   for (int k = 0; k < NN; ++k)
     F[k] = sin((FLT)0.7 * k) + IMA * cos((FLT)0.3 * k); // set F for t2
   ier = FINUFFT1D2(M, x, c, +1, 0, N, F, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("1d2 tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -143,9 +143,26 @@ int main() {
   for (int j = 0; j < M; ++j)
     c[j] = sin((FLT)1.3 * j) + IMA * cos((FLT)0.9 * j); // reset c for t3
   ier = FINUFFT1D3(M, x, c, +1, 0, N, s, F, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("1d3 tol=0:\twrong err code %d\n", ier);
     return 1;
+  }
+  { // user-locked upsampfac on 1d3 is used as given, even below MIN_AUTO_UPSAMPFAC.
+    finufft_opts opts_l18 = opts;
+    opts_l18.upsampfac    = 1.18f;
+    const FLT tol_l18     = 1e-3; // loose tol, above the rounding floor in float too
+    ier                   = FINUFFT1D3(M, x, c, +1, tol_l18, N, s, F, &opts_l18);
+    if (ier) {
+      printf("1d3 locked upsampfac=1.18:\twrong err code %d\n", ier);
+      return 1;
+    }
+    finufft_opts opts_l16 = opts;
+    opts_l16.upsampfac    = 1.6;
+    ier                   = FINUFFT1D3(M, x, c, +1, acc, N, s, F, &opts_l16);
+    if (ier) {
+      printf("1d3 locked upsampfac=1.6:\twrong err code %d\n", ier);
+      return 1;
+    }
   }
   ier = FINUFFT1D3(M, x, c, +1, acc, 0, s, F, &opts);
   if (ier) {
@@ -196,6 +213,25 @@ int main() {
     printf("1d3 XK prod too big:\twrong error code %d\n", ier);
     return 1;
   }
+  // type 3 with zero input points
+  ier = FINUFFT1D3(0, x, c, +1, acc, N, s, F, &opts);
+  if (ier != 0) { // this call should have succeeded
+    printf("1d3 with zero input points failed unexpectedly\n");
+    return 1;
+  }
+  // check that the output values are all zero
+  for (int i = 0; i < N; ++i) {
+    if (F[i] != CPX(0.0, 0.0)) {
+      printf("nonzero output value detected\n");
+      return 1;
+    }
+  }
+  // type 3 with zero output points
+  ier = FINUFFT1D3(M, x, c, +1, acc, 0, s, F, &opts);
+  if (ier != 0) { // this call should have succeeded
+    printf("1d3 with zero input points failed unexpectedly\n");
+    return 1;
+  }
   // spreadinterponly is defined for types 1,2 only; type 3 must ignore it
   opts.spreadinterponly = 1;
   ier                   = FINUFFT1D3(M, x, c, +1, acc, N, s, F, &opts);
@@ -217,7 +253,7 @@ int main() {
     return 1;
   }
   ier = FINUFFT1D1MANY(ndata, M, x, cm, +1, 0, N, Fm, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("1d1many tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -240,7 +276,7 @@ int main() {
     return 1;
   }
   ier = FINUFFT1D2MANY(ndata, M, x, cm, +1, 0, N, Fm, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("1d2many tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -263,7 +299,7 @@ int main() {
     return 1;
   }
   ier = FINUFFT1D3MANY(ndata, M, x, cm, +1, 0, N, s, Fm, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("1d3many tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -306,7 +342,7 @@ int main() {
   // 2222222222222222222222222222222222222222222222222222222222222222222222222
   printf("2D dumb cases.\n"); // (uses y=x, and t=s in type 3)
   ier = FINUFFT2D1(M, x, x, c, +1, 0, N, N, F, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("2d1 tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -334,7 +370,7 @@ int main() {
   for (int k = 0; k < NN; ++k)
     F[k] = sin((FLT)0.7 * k) + IMA * cos((FLT)0.3 * k); // set F for t2
   ier = FINUFFT2D2(M, x, x, c, +1, 0, N, N, F, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("2d2 tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -364,7 +400,7 @@ int main() {
   for (int j = 0; j < M; ++j)
     c[j] = sin((FLT)1.3 * j) + IMA * cos((FLT)0.9 * j); // reset c for t3
   ier = FINUFFT2D3(M, x, x, c, +1, 0, N, s, s, F, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("2d3 tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -399,7 +435,7 @@ int main() {
     return 1;
   }
   ier = FINUFFT2D1MANY(ndata, M, x, x, cm, +1, 0, N, N, Fm, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("2d1many tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -432,7 +468,7 @@ int main() {
     return 1;
   }
   ier = FINUFFT2D2MANY(ndata, M, x, x, cm, +1, 0, N, N, Fm, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("2d2many tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -465,7 +501,7 @@ int main() {
     return 1;
   }
   ier = FINUFFT2D3MANY(ndata, M, x, x, cm, +1, 0, N, s, s, Fm, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("2d3many tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -496,7 +532,7 @@ int main() {
   // 3333333333333333333333333333333333333333333333333333333333333333333333333
   printf("3D dumb cases.\n"); // z=y=x, and u=t=s in type 3
   ier = FINUFFT3D1(M, x, x, x, c, +1, 0, N, N, N, F, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("3d1 tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -524,7 +560,7 @@ int main() {
   for (int k = 0; k < NN; ++k)
     F[k] = sin((FLT)0.8 * k) - IMA * cos((FLT)0.3 * k); // set F for t2
   ier = FINUFFT3D2(M, x, x, x, c, +1, 0, N, N, N, F, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("3d2 tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -560,7 +596,7 @@ int main() {
   for (int j = 0; j < M; ++j)
     c[j] = sin((FLT)1.2 * j) - IMA * cos((FLT)0.8 * j); // reset c for t3
   ier = FINUFFT3D3(M, x, x, x, c, +1, 0, N, s, s, s, F, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("3d3 tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -595,7 +631,7 @@ int main() {
     return 1;
   }
   ier = FINUFFT3D1MANY(ndata, M, x, x, x, cm, +1, 0, N, N, N, Fm, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("3d1many tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -633,7 +669,7 @@ int main() {
     return 1;
   }
   ier = FINUFFT3D2MANY(ndata, M, x, x, x, cm, +1, 0, N, N, N, Fm, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("3d2many tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -672,7 +708,7 @@ int main() {
     return 1;
   }
   ier = FINUFFT3D3MANY(ndata, M, x, x, x, cm, +1, 0, N, s, s, s, Fm, &opts);
-  if (ier != FINUFFT_ERR_EPS_TOO_SMALL) {
+  if (ier != FINUFFT_ERR_TOL_TOO_SMALL) {
     printf("3d3many tol=0:\twrong err code %d\n", ier);
     return 1;
   }
@@ -719,6 +755,18 @@ int main() {
   FINUFFT_DESTROY(plan);
   FINUFFT_MAKEPLAN(3, 1, Ns, +1, 1, acc, &plan, NULL); // type 3, now kill it
   FINUFFT_DESTROY(plan);
+  { // type 3 adjoint with nk=0: each output c_j is an empty sum, so must be 0
+    FLT xa[1] = {0.25}, sa[1] = {0.0};
+    CPX ca[1] = {CPX(7.0, 3.0)}, Fa[1] = {CPX(0.0, 0.0)};
+    FINUFFT_MAKEPLAN(3, 1, Ns, +1, 1, acc, &plan, &opts);
+    FINUFFT_SETPTS(plan, 1, xa, NULL, NULL, 0, sa, NULL, NULL);
+    ier = FINUFFT_EXECUTE_ADJOINT(plan, ca, Fa);
+    FINUFFT_DESTROY(plan);
+    if (ier || ca[0] != CPX(0.0, 0.0)) {
+      printf("1d3 adjoint nk=0:\tier=%d c=(%.3g,%.3g)\n", ier, real(ca[0]), imag(ca[0]));
+      return 1;
+    }
+  }
   // *** todo: more extensive bad inputs and error catching in guru...
 
 #ifdef SINGLE

@@ -15,7 +15,7 @@
 // ------------- Library-wide algorithm parameter settings ----------------
 
 // Library version (is a string)
-#define FINUFFT_VER "2.6.0-dev"
+#define FINUFFT_VER "2.6.0-rc1"
 
 // Internal (nf1 etc) array allocation size that immediately raises error.
 // Increase this if you need >10TB (!) RAM...
@@ -176,12 +176,13 @@ private:
 
   int execute_internal(TC *cj, TC *fk, bool adjoint = false, int ntrans_actual = -1,
                        TC *aligned_scratch = nullptr, size_t scratch_size = 0) const;
-  void setup_spreadinterp(); // throws FINUFFT_ERR_EPS_TOO_SMALL if tol unachievable
-  void check_sigma(); // throws FINUFFT_ERR_EPS_TOO_SMALL if sigma too low for tol
-  double best_upsampfac() const; // density-aware sigma, types 1/2 (setpts)
-  // complexity-based sigma for type 3 (outer spread + inner t2 cost); X,S are the
-  // source/target interval half-widths over dims (see setpts).
-  double best_upsampfac_type3(const TF *X, const TF *S, BIGINT nk) const;
+  void setup_spreadinterp(); // throws FINUFFT_ERR_TOL_TOO_SMALL if tol unachievable
+  // Throws FINUFFT_ERR_TOL_TOO_SMALL if tol is not achievable
+  void check_sigma(double mode_diagonal);
+  double best_sigma_for_tol(int type, const std::array<double, 3> &nmodes,
+                            bool is_inner_t2) const;
+  double flops_type12(int ns, double sigma, const std::array<double, 3> &nmodes) const;
+  double flops_type3(int ns, double sigma, const std::array<double, 3> &S) const;
   void precompute_horner_coeffs();
   void set_nf_type12(BIGINT ms, BIGINT *nf) const;
   void onedim_fseries_kernel(BIGINT nf, std::vector<TF> &fwkerhalf) const;
@@ -326,7 +327,7 @@ inline void finufft_default_opts_t(finufft_opts *o)
   o->spread_nthr_atomic = -1;
   o->spread_max_sp_size = 0;
   o->spread_kerformula  = 0;
-  o->allow_eps_too_small = 0;
+  o->allow_tol_too_small = 0;
   o->fftw_lock_fun      = nullptr;
   o->fftw_unlock_fun    = nullptr;
   o->fftw_lock_data     = nullptr;

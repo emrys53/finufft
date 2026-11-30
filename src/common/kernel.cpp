@@ -9,6 +9,7 @@
 #include <finufft_common/spread_opts.h>
 #include <finufft_errors.h>
 #include <functional>
+#include <limits>
 
 // this module uses finufft_spread_opts but does not know about FINUFFT_PLAN class
 // nor finufft_opts. This allows it to be used by CPU & GPU.
@@ -57,39 +58,59 @@ std::function<double(double)> kernel_definition_lambda(
   }
 }
 
-double kernel_tolfac(int dim, int type) {
-  // Tolerance prefactor in the kernel aliasing law tol = tolfac*exp(-(ns-1)*pi*u).
-  // PER_DIM^(dim-1) compensates empirical per-dimension error worsening; type 3 is TYPE3
-  // worse (affects the outer spread, not the inner type-2). Shared by
-  // theoretical_kernel_ns, smallest_sigma_for_ns and analytic_upsampfac so they cannot
-  // drift apart (a past source of type-3 inconsistency). PER_DIM and TYPE3 are distinct
-  // empirical fudge factors that happen to share the value 1.4. Integer-power multiply
-  // rather than std::pow.
-  constexpr double TOLFAC_1D = 0.18; // 1D type-1/2 base prefactor
-  constexpr double TOLFAC_PER_DIM = 1.4; // per-extra-dim worsening, ^(dim-1)
-  constexpr double TOLFAC_TYPE3 = 1.4; // type-3 outer-spread extra worsening
-  constexpr auto ipow = [](double base, int n) {
-    double r = 1.0;
-    for (int i = 0; i < n; ++i) r *= base;
-    return r;
-  };
-  return TOLFAC_1D * ipow(TOLFAC_PER_DIM, dim - 1) * (type == 3 ? TOLFAC_TYPE3 : 1.0);
+static double kernel_tolfac(int dim, int type) {
+  // Tolerance prefactor in the below kernel aliasing law. (Fitted Barnett Jan 2026).
+  // PER_DIM^(dim-1) covers the measured error growth per dimension; TYPE3 covers the
+  // type-3 outer spread. The two are separate fits that share the value 1.4. The width
+  // law and its inverse both read it, so they cannot disagree.
+  constexpr double TOLFAC_1D      = 0.18; // 1D type-1/2 base prefactor
+  constexpr double TOLFAC_PER_DIM = 1.4;  // per-extra-dim worsening, ^(dim-1)
+  constexpr double TOLFAC_TYPE3   = 1.4;  // type-3 outer-spread extra worsening
+  return TOLFAC_1D * std::pow(TOLFAC_PER_DIM, dim - 1) * (type == 3 ? TOLFAC_TYPE3 : 1.0);
 }
 
-int theoretical_kernel_ns(double tol, int dim, int type,
-                          const finufft_spread_opts &spopts) {
-  // returns ideal preferred spread width (ns, a.k.a. w) using convergence rate,
-  // in exact arithmetic, to achieve requested tolerance tol. Possibly uses
-  // other parameters in spopts (upsampfac, kerformula,...). No clipping of ns
-  // to valid range done here. Input upsampfac must be >1.0.
-  double sigma = spopts.upsampfac;
-  // generic formula for PSWF-like kernels. Currently for kf=8, PSWF (beta shift).
-  // tweak tolfac and nsoff for user tol matching (& tolsweep passing) over sigma...
+int theoretical_kernel_ns(double tol, int dim, int type, double sigma) {
+  /* Spread/interp kernel width ns (aka w) that meets tol at upsampfac sigma > 1 in exact
+     arithmetic, via a kernel aliasing law. The law is given by keeping only the
+     exponential term in equation (1.7) or (4.6) in the [FIN] publication, then inverting
+     for w given tol (ie eps_infty) and sigma.
+     A prefactor (the above kernel_tolfac), and w offset (NSOFF), were hand fitted so ns
+     with the PSWF kernel with default shape parameter gives errors lying below dotted
+     lines in tolsweeptest.m and hence passes tolsweeptest.cpp (by Barnett, Jan 2026).
+     The aliasing kernel error model is thus (tol being relative tolerance),
+             tol ~ eps_infty = tolfac.exp(-pi*(w-NSOFF)*sqrt(1-1/sigma)) .
+     Notes:
+     1) min_sigma_for_aliasing_error() below must be the inverse of this function
+        (without the ceil operation).
+     2) The use of ceil to get the integer output is crucial (see testutils.cpp).
+     3) Any similarity of (w-NSOFF) to (w-1) in eqn (1.7) is coincidental, since hand-fit.
+     Barnett Jan 2026; tolfac split out Fall 2026; updated docs 11/8/26.
+  */
   const double tolfac = kernel_tolfac(dim, type);
-  const double nsoff = 1.0; // width offset (helps balance err over sigma range)
-  int ns = (int)std::ceil(
+  int ns              = (int)std::ceil(
       std::log(tolfac / tol) / (finufft::common::PI * std::sqrt(1.0 - 1.0 / sigma)) +
-      nsoff);
+      common::NSOFF);
+  return ns;
+}
+
+// Widest ns that does not lose accuracy to catastrophic cancellation in float, at low
+// sigma. Used below.
+static int float_max_ns_cc(double sigma, int dim) {
+  constexpr double UPSAMPFAC_STEP = 1.0 / 0.075;
+  return 8 + static_cast<int>(std::floor(
+                 std::max(0.0, (sigma - 0.975 - 0.125 * dim) * UPSAMPFAC_STEP)));
+}
+
+// Clip kernel width ns to compiled kernel evaluator limits, and apply max limit
+// due to catastrophic cancellation.
+int clamp_kernel_ns(int ns, double upsampfac, int dim, bool is_float) {
+  using common::MAX_NSPREAD;
+  const int max_ns = is_float ? MAX_NSPREAD<float> : MAX_NSPREAD<double>;
+  ns               = std::max(common::MIN_NSPREAD, ns);
+  ns               = std::min(ns, max_ns);
+  // Float catastrophic-cancellation guard. Both sides are int, so a huge upsampfac
+  // cannot overflow.
+  if (is_float) ns = std::min(ns, float_max_ns_cc(upsampfac, dim));
   return ns;
 }
 
@@ -145,115 +166,128 @@ void set_kernel_shape_given_ns(finufft_spread_opts &spopts, int debug) {
   }
 }
 
+double min_sigma_for_aliasing_error(double tol, int dim, int type, int ns) {
+  // An analytic inverse for the (ns,sigma) relationship in theoretical_kernel_ns()
+  // above, without its final ceil operation. Returns +infinity if no sigma can
+  // achieve tol (eps_infty). See testutils.cpp for test.
+  const double u =
+      std::log(kernel_tolfac(dim, type) / tol) / ((ns - common::NSOFF) * common::PI);
+  // crucial that the following is +infinity (since needs to be > MAX_AUTO_UPSAMPFAC)
+  if (!(u < 1.0)) return std::numeric_limits<double>::infinity(); // unachievable
+  if (u <= 0.0) return 1.0;
+  return 1.0 / (1.0 - u * u);
+}
+
+double min_sigma_for_deconv_error(double tol, int dim, int ns, double eps_mach) {
+  /* Analytic solution of the sigma that matches tol given ns, in an error model for
+     rounding amplification due to division by kernel FT at the largest freq N/2.
+     Its main use is in stopping too small a sigma being auto-chosen by
+     best_sigma_for_tol(), and in deciding if to throw FINUFFT_ERR_TOL_TOO_SMALL
+     later in check_sigma().
+     The formula inverted for sigma is, recalling w is another symbol for ns,
+
+       tol ~ c * eps_mach * r_dyn(sigma,w),                              (1)
+
+     where c=dim is currently the dimension (1,2, or 3), at least by AI fitting
+     over the w range where float_max_ns_cc() restricts to.
+     r_dyn is the 1D deconvolution dynamic range (3.21) of the [FIN] paper,
+
+       r_dyn ~ exp(beta - sqrt(beta^2 - (pi.w/2sigma)^2) ).              (2)
+
+     We assume the kernel shape beta is always set according to w & sigma
+     via its standard ES-kernel model formula (4.5) with gamma=1,
+
+       beta = pi.w.( 1-1/(2sigma) )                                      (3)
+
+     the beta_cutoff formula in the above set_kernel_shape_given_ns().
+     The inversion procedure first gets r_dyn easily from (1). Then comes the
+     tricky part: solving for sigma given r_dyn. Combining (2) and (3) gives:
+
+       2.log(r_dyn)/(pi.w) =:  v  = 2 - 1/sigma - 2.sqrt(1 - 1/sigma)    (4)
+                                  = 1 + y^2 - 2y
+
+     where y^2 = 1-1/sigma is in (0,1). Solving the quadratic for y gives
+
+       y = 1 - sqrt(v) =: 1-q,         where q = sqrt(v)                 (5)
+
+     from which one gets sigma = 1/(1-y^2) = 1/[q(2-q)].                 (6)
+     Barbone's derivation is in the convo here:
+     https://github.com/flatironinstitute/finufft/pull/951
+
+     It may instead be simpler to exploit r_dyn ~ exp(beta) * tol, which
+     expresses the sketch in Fig. 3.1(b), but the above suffices.
+
+     Notes: theory would predict (r_dyn)^dim instead of c=dim above, and this
+     would apply for the larger w values in float.
+     However, Barnett believes that the exact result of this formula is not
+     crucial, because the empirically-fitted float_max_ns_cc() above is what
+     actually prevents deconv CC (large ns, small sigma, float prec case).
+     TODO: understand this, possibly unify with float_max_ns_cc().
+  */
+  const double r_dyn = tol / (dim * eps_mach); // solves (1) above for r_dyn
+  const double v     = 2.0 * std::log(r_dyn) / (common::PI * ns); // (4) above
+  if (!(v > 0.0)) return std::numeric_limits<double>::infinity(); // unachievable
+  const double q = std::min(std::sqrt(v), 1.0);                   // implements (5)
+  return 1.0 / (q * (2.0 - q));                                   // implements (6)
+}
+
 } // namespace finufft::kernel
 
 namespace finufft::common {
 
-double smallest_sigma_for_ns(double tol, int dim, int type, int ns_target) {
-  // Invert theoretical_kernel_ns's generic branch (kerformula=0):
-  //   ns = ceil( log(tolfac/tol) / (pi*sqrt(1-1/sigma)) + nsoff ),  nsoff = 1.0.
-  // Smallest sigma reaching ns_target sets the ceil argument to ns_target, so
-  // sqrt(1-1/sigma) = log(tolfac/tol) / (pi*(ns_target-1)). Stays in lockstep with
-  // the forward formula via kernel_tolfac and the matching nsoff.
-  // Inverts only the generic (kerformula=0) branch of theoretical_kernel_ns, which is
-  // what the upsampfac heuristic uses; a plan with kerformula>0 (e.g. legacy ES) uses a
-  // different width law, but the heuristic does not call this for those, so they cannot
-  // disagree.
-  const double tolfac = kernel::kernel_tolfac(dim, type);
-  // Clamped to MAX_AUTO_UPSAMPFAC (the performance range this inverse spans;
-  // lowest_sigma re-applies the tighter accuracy cap).
-  if (tol <= 0) return MAX_AUTO_UPSAMPFAC;
-  if (tol >= tolfac) return MIN_CHECK_SIGMA + 0.01;
-  const double u = std::log(tolfac / tol) / ((ns_target - 1.0) * PI);
-  if (u >= 1.0) return MAX_AUTO_UPSAMPFAC;
-  return std::min(1.0 / (1.0 - u * u), MAX_AUTO_UPSAMPFAC);
+// For heuristics only: a mirror of makeplan:set_nf_type12() except without a plan.
+// To-do: consider having makeplan call this as SSOT, since a pain to maintain two
+// functions!
+BIGINT fine_grid_len(double sigma, double n_modes, int ns) {
+  return next235(std::max(BIGINT(std::ceil(sigma * n_modes)), BIGINT(2 * ns)), 2);
 }
 
-double lowest_sigma(double tol, int dim, int ns, double eps_mach, double gridlen) {
-  // Minimum sigma achieving requested tol. Two regimes:
-  //
-  //   r = tol / eps_round,  eps_round = 0.48 * eps_mach * N.
-  //
-  // Kernel regime (r >= 10): pure analytical inversion of the aliasing formula,
-  //   exact to ~0.0001 sigma (validated in find_sigma_bound.py).
-  //
-  // Transition regime (r < 10): the rounding floor matters. A polynomial
-  //   correction in 1/r is added to sigma_pure to account for the floor:
-  //     sigma = sigma_pure + a2/r^2 + a1/r + a0
-  //   Coefficients fit by least-squares on empirical sigma_min data across
-  //   N=50..5000, types 1-3, dim 1 (see devel/find_sigma_bound.py).
-  //   Separate coefficients for ns>8 (double) and ns<=8 (float).
-  const double eps_round = 0.48 * eps_mach * gridlen;
-  const double r = tol / eps_round;
-  if (r <= 0.5) return MAX_CHECK_SIGMA;
-  // type=1 here: the floor correction below is type-agnostic and check_sigma's
-  // feasibility view uses the type-1 (type 1/2) kernel prefactor.
-  const double sigma_pure = smallest_sigma_for_ns(tol, dim, 1, ns);
-  if (r >= 10.0)
-    return std::min(sigma_pure, MAX_CHECK_SIGMA); // accuracy cap (constants.h)
-  // Poly(1/r) correction coefficients {a2, a1, a0}, fit across all types:
-  const double a2 = ns > 8 ? 0.014 : 0.555;
-  const double a1 = ns > 8 ? 0.291 : -0.290;
-  const double a0 = ns > 8 ? -0.043 : 0.071;
-  const double inv_r = 1.0 / r;
-  const double correction = (a2 * inv_r + a1) * inv_r + a0;
-  return std::min(sigma_pure + std::max(correction, 0.0), MAX_CHECK_SIGMA);
+std::tuple<BIGINT, double, double> nhg_type3(double sigma, double X, double S, int ns,
+                                             BIGINT max_nf) {
+  /* Sets nf (number fine grid pts), h (fine grid spacing), gamma (x_j rescaling factor)
+     for type 3 transforms only. These are returned in a tuple (nf, h, gam).
+     Satisfying the constraints for type 3 is hard-won and elaborate; see Sec 3.3 [FIN].
+     This is now the single source of truth for the set_nhg_type3 task, used by:
+     CPU (setpts.hpp), GPU (cuda/makeplan.cu), and the type-3 upsampfac CPU cost model
+     (src/heuristics.cpp).
+
+     Inputs:
+       X and S are the xj and sk interval half-widths respectively.
+       ns = kernel width
+       max_nf is an upper limit, historically to protect next235, and used the same
+          MAX_NF fine-grid allocation guard. (to-do: check if needed).
+     Outputs:
+       nf is the size of upsampled grid for a given single dimension.
+       h is the grid spacing = 2pi/nf
+       gam is the x rescale factor, ie x'_j = x_j/gam  (modulo shifts).
+
+     History: Barnett 2/13/17. Caught inf/nan 3/14/17. io int types changed 3/28/17
+     New logic 6/12/17. Extracted Barbone 6/26 to unify logic (SSOT); recovered doc
+     Barnett 11/8/26.
+  */
+  const int nss = ns + 1; // since ns may be odd
+  double Xs = X, Ss = S;  // tweak so X*S>=1, handling X=0 and/or S=0
+  if (Xs == 0.0) {
+    if (Ss == 0.0) {
+      Xs = Ss = 1.0;
+    } else
+      Xs = 1.0 / Ss;
+  } else
+    Ss = std::max(Ss, 1.0 / Xs);
+  double nfd = 2.0 * sigma * Ss * Xs / PI + nss;
+  if (!std::isfinite(nfd)) nfd = 0.0;
+  BIGINT nf = std::max((BIGINT)nfd, (BIGINT)(2 * ns)); // catch too-small / nan / +-inf
+  if (nf < max_nf) nf = next235(nf, 2);                // else too big; spread will error
+  return {nf, 2.0 * PI / (double)nf, (double)nf / (2.0 * sigma * Ss)};
 }
 
-bool upsampfac_feasible(double sigma, double tol, int dim, int type, double eps_mach,
-                        int max_nspread, bool is_float, double maxN) {
-  // Purpose: returns whether the plan pipeline would ACCEPT this upsampfac at this tol,
-  // i.e. "feasible" = makeplan/check_sigma would neither throw nor silently lose
-  // accuracy. The upsampfac heuristic only ever proposes sigmas that pass this, so its
-  // pick always survives the real plan. maxN = largest mode count over dims (binds the
-  // fine grid); unused for type 3.
-  //
-  // Mirrors the plan pipeline's gates: clamp_kernel_ns covers the setup_spreadinterp
-  // width cap and the float catastrophic-cancellation guard (a clamped width would
-  // throw there or silently lose accuracy). Type 3 has no check_sigma, so that is its
-  // only gate; types 1/2 must also pass check_sigma's lowest_sigma test on the fine
-  // grid set_nf_type12 would build at this sigma.
-  // NB this assumes the generic (kerformula=0) width formula; see the so.kerformula=0
-  // below. A plan run with opts.spread_kerformula>0 may need a slightly different ns, but
-  // the heuristic and check_sigma both use the default kernel, so they stay consistent.
-  finufft_spread_opts so{};
-  so.kerformula = 0; // generic (PSWF-like) ns formula in theoretical_kernel_ns
-  so.upsampfac = sigma;
-  const int ns_t = kernel::theoretical_kernel_ns(tol, dim, type, so);
-  const int ns = kernel::clamp_kernel_ns(ns_t, sigma, max_nspread, is_float);
-  if (ns < ns_t) return false;
-  if (type == 3) return true;
-  // fine-grid length as set_nf_type12 builds it (largest dim binds).
-  const BIGINT nf = fine_grid_len(sigma, maxN, ns);
-  return lowest_sigma(tol, dim, ns, eps_mach, (double)nf) <= sigma;
-}
-
-double analytic_upsampfac(double tol, int dim, int type, double eps_mach, int max_nspread,
-                          bool is_float, double maxN) {
-  // Smallest sigma in [MIN_AUTO_UPSAMPFAC, MAX_AUTO_UPSAMPFAC] the plan pipeline accepts
-  // (via upsampfac_feasible), found by bisection. This is the optimum directly when the
-  // FFT dominates (always type 3; sparse types 1/2) and is the lower end of the
-  // heuristic's candidate range otherwise. Returns MAX_AUTO_UPSAMPFAC when tol is
-  // unachievable (the largest sigma, which minimizes both ns and the roundoff
-  // amplification, getting closest to tol; the plan pipeline then reports the error).
-  // maxN = largest mode count over dims (1 for type 3).
-  auto feasible = [&](double sigma) {
-    return upsampfac_feasible(sigma, tol, dim, type, eps_mach, max_nspread, is_float,
-                              maxN);
-  };
-
-  // feasible() is not exactly monotone (integer ns and 235-smooth grid steps), but
-  // any flicker only costs a negligibly larger feasible sigma, never correctness:
-  // the returned value was itself accepted by feasible().
-  if (feasible(MIN_AUTO_UPSAMPFAC)) return MIN_AUTO_UPSAMPFAC;
-  if (!feasible(MAX_AUTO_UPSAMPFAC))
-    return MAX_AUTO_UPSAMPFAC; // pipeline reports the error
-  double lo = MIN_AUTO_UPSAMPFAC, hi = MAX_AUTO_UPSAMPFAC;
-  for (int i = 0; i < 40; ++i) { // invariant: feasible(hi) && !feasible(lo)
-    const double mid = 0.5 * (lo + hi);
-    (feasible(mid) ? hi : lo) = mid;
-  }
-  return hi; // smallest feasible sigma to ~1e-12 resolution
+double rounding_error(double eps_mach, double mode_diagonal) {
+  // Error model for inevitable rounding error amplification due to the condition
+  // number of the NUDFT problem (Remark 9 in [FIN] paper; also see "math" section of
+  // docs/trouble.rst). The prefactor is fitted (Barbone, Fall 2026).
+  // mode_diagonal is the Pythagorean sum of the Ni mode dimensions (i=1,..,dim).
+  // eps_mach is machine epsilon as usual.
+  return ROUND_FAC * eps_mach * mode_diagonal;
 }
 
 } // namespace finufft::common

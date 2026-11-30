@@ -37,8 +37,8 @@ int main() {
   rc = check_rc("ntrans invalid", rc, FINUFFT_ERR_NTRANS_NOTVALID, 4);
   if (rc) return rc;
 
-  // Invalid nmodes -> expect FINUFFT_ERR_NDATA_NOTVALID
-  const int64_t Nbad[3] = {0, 1, 1};
+  // Negative nmodes -> expect FINUFFT_ERR_NDATA_NOTVALID
+  const int64_t Nbad[3] = {-1, 1, 1};
   rc                    = cufinufftf_makeplan(1, 1, Nbad, 1, 1, 1e-5f, &fplan, NULL);
   rc                    = check_rc("nmodes invalid", rc, FINUFFT_ERR_NDATA_NOTVALID, 5);
   if (rc) return rc;
@@ -70,6 +70,28 @@ int main() {
   rc = check_rc("insufficient shmem", rc, FINUFFT_ERR_INSUFFICIENT_SHMEM, 8);
   if (rc) return rc;
 
+  // Negative gpu_(o)binsize* -> expect FINUFFT_ERR_BINSIZE_NOTVALID for each method
+  int *const binsizes[] = {&opts.gpu_binsizex,  &opts.gpu_binsizey,  &opts.gpu_binsizez,
+                           &opts.gpu_obinsizex, &opts.gpu_obinsizey, &opts.gpu_obinsizez};
+  for (const int method : {0, 1, 2, 3, 4})
+    for (int i = 0; i < 6; ++i) {
+      cufinufft_default_opts(&opts);
+      opts.gpu_method = method;
+      *binsizes[i]    = -1;
+      char label[64];
+      snprintf(label, sizeof label, "negative binsize %d, method %d", i, method);
+      rc |= check_rc(label, cufinufftf_makeplan(1, 3, N, 1, 1, 1e-5f, &fplan, &opts),
+                     FINUFFT_ERR_BINSIZE_NOTVALID, 10);
+    }
+
+  // Invalid gpu_method -> expect FINUFFT_ERR_METHOD_NOTVALID
+  cufinufft_default_opts(&opts);
+  opts.gpu_method = 5;
+  rc |= check_rc("gpu_method invalid",
+                 cufinufftf_makeplan(1, 3, N, 1, 1, 1e-5f, &fplan, &opts),
+                 FINUFFT_ERR_METHOD_NOTVALID, 11);
+  if (rc) return rc;
+
   // Destroy null -> expect FINUFFT_ERR_PLAN_NOTVALID
   rc = cufinufft_destroy(NULL);
   rc = check_rc("destroy null", rc, FINUFFT_ERR_PLAN_NOTVALID, 21);
@@ -91,6 +113,28 @@ int main() {
   rc = cufinufftf_setpts(fplan, 1, NULL, NULL, NULL, -1, NULL, NULL, NULL);
   rc = check_rc("type3 N invalid", rc, FINUFFT_ERR_NUM_NU_PTS_INVALID, 25);
   cufinufftf_destroy(fplan);
+  if (rc) return rc;
+
+  // M < 0 or > INT32_MAX -> expect FINUFFT_ERR_NUM_NU_PTS_INVALID (matches CPU)
+  rc = cufinufftf_makeplan(1, 1, N, 1, 1, 1e-5f, &fplan, NULL);
+  rc = check_rc("makeplan (M invalid)", rc, CUFINUFFT_SUCCESS, 26);
+  if (rc) return rc;
+  rc = cufinufftf_setpts(fplan, -1, NULL, NULL, NULL, 0, NULL, NULL, NULL);
+  rc = check_rc("setpts M negative", rc, FINUFFT_ERR_NUM_NU_PTS_INVALID, 27);
+  if (rc) return rc;
+  rc = cufinufftf_setpts(fplan, (int64_t)INT32_MAX + 1, NULL, NULL, NULL, 0, NULL, NULL,
+                         NULL);
+  rc = check_rc("setpts M huge", rc, FINUFFT_ERR_NUM_NU_PTS_INVALID, 28);
+  cufinufftf_destroy(fplan);
+  if (rc) return rc;
+  rc = cufinufftf1d1(-1, NULL, NULL, 1, 1e-5f, 16, NULL, NULL);
+  rc = check_rc("1d1 M negative", rc, FINUFFT_ERR_NUM_NU_PTS_INVALID, 29);
+  if (rc) return rc;
+  rc = cufinufftf1d1((int64_t)1e16, NULL, NULL, 1, 1e-5f, 16, NULL, NULL);
+  rc = check_rc("1d1 M huge", rc, FINUFFT_ERR_NUM_NU_PTS_INVALID, 30);
+  if (rc) return rc;
+  rc = cufinufftf1d3(1, NULL, NULL, 1, 1e-5f, (int64_t)1e16, NULL, NULL, NULL);
+  rc = check_rc("1d3 nk huge", rc, FINUFFT_ERR_NUM_NU_PTS_INVALID, 31);
   if (rc) return rc;
 
   printf("cufinufft_error_handling: PASS\n");

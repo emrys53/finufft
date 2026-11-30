@@ -16,16 +16,13 @@
        -I../include ../src/utils.o -o testutilsf -lgomp -DSINGLE
 */
 
-// This switches FLT macro from double to float if SINGLE is defined, etc...
-
 #include "finufft/utils.hpp"
 #include "utils/norms.hpp"
-#include <finufft/heuristics.hpp>  // complexity-based upsampfac (sigma) picker
+#include <finufft_common/kernel.h>
+// This switches FLT macro from double to float if SINGLE is defined, etc...
 #include <finufft/test_defs.hpp>
-#include <finufft_common/kernel.h> // plan-time piecewise-Horner kernel fit
 
 using namespace finufft::common;
-using namespace finufft::heuristics;
 using namespace finufft::kernel;
 
 int main() {
@@ -98,10 +95,12 @@ int main() {
   constexpr FLT EPSILON = std::numeric_limits<FLT>::epsilon();
   FLT relerr            = 2.0 * EPSILON; // 1 ULP, fine since 1.0 rep exactly
   if (std::abs(infnorm(M, &a[0]) - 1.0) > relerr) return 1;
-  if (std::abs(twonorm(M, &a[0]) - std::sqrt((FLT)M)) > relerr * std::sqrt((FLT)M)) return 1;
+  if (std::abs(twonorm(M, &a[0]) - std::sqrt((FLT)M)) > relerr * std::sqrt((FLT)M))
+    return 1;
   b[0] = CPX(0.0, 0.0); // perturb b from a
   if (std::abs(errtwonorm(M, &a[0], &b[0]) - 1.0) > relerr) return 1;
-  if (std::abs(std::sqrt((FLT)M) * relerrtwonorm(M, &a[0], &b[0]) - 1.0) > relerr) return 1;
+  if (std::abs(std::sqrt((FLT)M) * relerrtwonorm(M, &a[0], &b[0]) - 1.0) > relerr)
+    return 1;
 
 #ifndef SINGLE
   // Plan-time piecewise-Horner kernel fit (finufft::kernel::fit_horner_coeffs). Both
@@ -122,11 +121,16 @@ int main() {
       std::vector<T> coeffs(std::size_t(nc) * ns);
       fit_horner_coeffs<T>(spopts, nc, ns, 0.0, coeffs.data());
       const auto phi   = kernel_definition_lambda(spopts);
-      // The aliasing law the width comes from, tol = tolfac*exp(-(ns-1)*pi*u), inverted
-      // for the tol that produced this ns. tolfac is smallest for 1D types 1 and 2 and
-      // the forward formula ceils, so this is the strictest tol any plan asks.
+      // The aliasing law the width comes from, tol = tolfac*exp(-(ns-NSOFF)*pi*u),
+      // inverted for the tol that produced this ns. tolfac is smallest for 1D types 1
+      // and 2 and the forward formula ceils, so this is the strictest tol any plan asks.
+      // tolfac is private to kernel.cpp: its inverse min_sigma_for_aliasing_error at a
+      // reference tol0 gives u0, and the law's ratio form gives tol from tol0.
+      const double tol0 = 1e-2;
+      const double u0 =
+          std::sqrt(1.0 - 1.0 / min_sigma_for_aliasing_error(tol0, 1, 1, ns));
       const double u   = std::sqrt(1.0 - 1.0 / sigma);
-      const double tol = kernel_tolfac(1, 1) * std::exp(-(ns - 1) * PI * u);
+      const double tol = tol0 * std::exp(-(ns - NSOFF) * PI * (u - u0));
       // The fit must not eat a noticeable share of the budget. Both constants are
       // empirical, with no analytic bound behind them; widen them only against a
       // measurement. Aliasing binds at small ns, the eps floor at large ns.
@@ -177,8 +181,9 @@ int main() {
     for (int k = 0; k <= 39; ++k) {
       const double sigma = 1.05 + 0.05 * k; // 1.05 .. 3.00
       for (int ns = MIN_NSPREAD; ns <= MAX_NSPREAD<float>; ++ns) {
-        // clamp_kernel_ns caps float to FLOAT_MAX_NS_CC below FLOAT_CC_UPSAMPFAC_LIMIT
-        if (sigma < FLOAT_CC_UPSAMPFAC_LIMIT && ns > FLOAT_MAX_NS_CC) continue;
+        // skip the widths the float catastrophic-cancellation cap forbids at this sigma
+        // (dim 1 has the loosest cap)
+        if (clamp_kernel_ns(ns, sigma, 1, true) < ns) continue;
         if (!check_fit(0.0f, sigma, ns) || !check_float_is_rounded_double(sigma, ns))
           return 1;
       }
@@ -186,96 +191,44 @@ int main() {
         if (!check_fit(0.0, sigma, ns)) return 1;
     }
   }
+#endif
 
-  // Complexity-based upsampfac (sigma) picker (finufft/heuristics.hpp). The block
-  // exercises both precisions explicitly, so it runs once in the double build.
+  // Test that ns -> sigma -> sigma_pad -> ns is the identity operation, where the
+  // first step is min_sigma_for_aliasing_error(), the middle increases sigma slightly
+  // (the sign here relies on ceil not floor being used in theoretical_kernel_ns),
+  // and the third step is theoretical_kernel_ns() itself. Ie, this tests that
+  // min_sigma_for_aliasing_error is the inverse function of the formula inside
+  // theoretical_kernel_ns (omitting its ceil step), with respect to ns and sigma,
+  // holding tol and all else fixed. This is needed so an auto-chosen sigma causes the
+  // same ns as assumed in the CPU cost model to be chosen later in the plan.
+  // Barnett 11/8/26 simplified and covers usage precisely needed in best_sigma_for_tol()
   {
-    const double eps_d = std::numeric_limits<double>::epsilon();
-    const double eps_f = std::numeric_limits<float>::epsilon();
-    const int ns_d = MAX_NSPREAD<double>, ns_f = MAX_NSPREAD<float>;
-
-    // (A) ns is non-increasing as sigma rises (the minimizer enumerates one candidate
-    // per achievable width). Double holds over the whole auto range; float only above
-    // FLOAT_CC_UPSAMPFAC_LIMIT, since below it the catastrophic-cancellation guard caps
-    // ns low, so ns jumps up at the threshold.
-    const double tols[] = {1e-3, 1e-6, 1e-10, 1e-13};
+    int nchecked = 0, nfailed = 0;
     for (int dim = 1; dim <= 3; ++dim)
-      for (int type = 1; type <= 3; ++type)
-        for (double tol : tols) {
-          int prev_d = 1 << 30, prev_f = 1 << 30;
-          for (double s = MIN_AUTO_UPSAMPFAC; s <= MAX_AUTO_UPSAMPFAC + 1e-9; s += 0.05) {
-            const int nd = kernel_width_at<double>(tol, dim, type, s);
-            if (nd > prev_d) {
-              printf("fail: ns(double) rose: dim=%d type=%d tol=%.0e sigma=%.2f\n", dim,
-                     type, tol, s);
-              return 1;
+      for (int k = 1; k <= 15; ++k) {
+        const double tol = std::pow(10.0, -k);
+        for (int ns = 2; ns <= MAX_NSPREAD<FLT>; ++ns) {
+          for (int type = 1; type <= 3; ++type) {
+            const auto sigma_ns = min_sigma_for_aliasing_error(tol, dim, type, ns);
+            // note: since min_sigma_for_deconv_error is not invokved, the following
+            // actually tests some sigma's not needed in best_sigma_for_tol...
+            if (sigma_ns < MIN_AUTO_UPSAMPFAC || sigma_ns > MAX_AUTO_UPSAMPFAC) continue;
+            const double sigma_pad = sigma_ns + UPSAMPFAC_EDGE_PAD; // bump, constants.h
+            ++nchecked;
+            int tkns = theoretical_kernel_ns(tol, dim, type, sigma_pad);
+            if (tkns != ns) {
+              printf("\tfail: ns=%d tkns=%d sigma_pad=%.16g\n", ns, tkns, sigma_pad);
+              ++nfailed;
             }
-            prev_d = nd;
-            if (s < FLOAT_CC_UPSAMPFAC_LIMIT) continue; // skip float CC-capped region
-            const int nf = kernel_width_at<float>(tol, dim, type, s);
-            if (nf > prev_f) {
-              printf("fail: ns(float) rose: dim=%d type=%d tol=%.0e sigma=%.2f\n", dim,
-                     type, tol, s);
-              return 1;
-            }
-            prev_f = nf;
           }
         }
-
-    // (B) The narrow-kernel lever is real: at tight tol, ns strictly drops from
-    // sigma 2.0 to 2.5 (double, dim 3), so higher sigma can pay off.
-    if (!(kernel_width_at<double>(1e-13, 3, 1, 2.5) <
-          kernel_width_at<double>(1e-13, 3, 1, 2.0))) {
-      printf("fail: expected ns(2.5) < ns(2.0) at tol=1e-13 dim=3\n");
+      }
+    if (nchecked == 0 || nfailed) { // an empty sweep proves nothing
+      printf("fail: min_sigma_for_aliasing_error does not match ns in %d of %d cases\n",
+             nfailed, nchecked);
       return 1;
     }
-
-    // (C) sigma=2.5 is feasible down to eps_mach for every dim/type, both precisions ->
-    // analytic_upsampfac never returns an infeasible sigma for any tol the pipeline
-    // forwards (it clamps tol up to eps_mach first).
-    for (int dim = 1; dim <= 3; ++dim)
-      for (int type = 1; type <= 3; ++type) {
-        const double maxN = 256;
-        if (!upsampfac_feasible(MAX_AUTO_UPSAMPFAC, eps_d, dim, type, eps_d, ns_d, false,
-                                maxN) ||
-            !upsampfac_feasible(MAX_AUTO_UPSAMPFAC, eps_f, dim, type, eps_f, ns_f, true,
-                                maxN)) {
-          printf("fail: sigma=2.5 infeasible at eps_mach: dim=%d type=%d\n", dim, type);
-          return 1;
-        }
-      }
-
-    // (D) analytic_upsampfac returns a sigma that is itself feasible, for a range of
-    // achievable tols (its contract: the pick always survives the real plan).
-    for (double tol : tols) {
-      const double maxN = 1e4;
-      const double s = analytic_upsampfac(tol, 2, 1, eps_d, ns_d, false, maxN);
-      if (!(s >= MIN_AUTO_UPSAMPFAC - 1e-9 && s <= MAX_AUTO_UPSAMPFAC + 1e-9) ||
-          !upsampfac_feasible(s, tol, 2, 1, eps_d, ns_d, false, maxN)) {
-        printf("fail: analytic sigma %.3f not feasible/in range at tol=%.0e\n", s, tol);
-        return 1;
-      }
-    }
-
-    // (E) Density drives the pick: a spread-dominated transform (many points, small
-    // grid) chooses a larger sigma than an FFT-dominated one (few points, large grid).
-    {
-      const int dim = 3, type = 1, nthr = 1;
-      const double tol = 1e-13; // tight enough that ns drops across [2.0,2.5]
-      const double dense_modes[3] = {64, 64, 64};
-      const double sparse_modes[3] = {512, 512, 512};
-      const double sigma_dense =
-          best_type12<double>(tol, dim, type, nthr, dense_modes, /*npts=*/5e7).sigma;
-      const double sigma_sparse =
-          best_type12<double>(tol, dim, type, nthr, sparse_modes, /*npts=*/1e3).sigma;
-      if (!(sigma_dense > sigma_sparse) || !(sigma_dense > MAX_CHECK_SIGMA - 1e-9)) {
-        printf("fail: dense sigma (%.3f) should exceed sparse (%.3f) and 2.0\n",
-               sigma_dense, sigma_sparse);
-        return 1;
-      }
-    }
   }
-#endif
 
 #ifdef SINGLE
   printf("testutilsf passed.\n");

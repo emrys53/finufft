@@ -2,6 +2,7 @@
 // Mirrors CPU src/makeplan.cpp. Also hosts the cufft_plan RAII destructor,
 // which is tied to plan setup.
 
+#include <cstdint>
 #include <iostream>
 
 #include <cufinufft/contrib/helper_cuda.h>
@@ -69,14 +70,14 @@ void cufinufft_plan_t<T>::setup_spreadinterp()
   }
 
   // Width from the aliasing law, then clipped to what is compiled: MAX_NSPREAD<T>,
-  // and the catastrophic-cancellation cap for float below FLOAT_CC_UPSAMPFAC_LIMIT.
-  const int ns_theory = theoretical_kernel_ns((double)eps, dim, type, spopts);
+  // and the catastrophic-cancellation cap for float at low upsampfac.
+  const int ns_theory = theoretical_kernel_ns((double)eps, dim, type, upsampfac);
   if (ns_theory > MAX_NSPREAD<T>)
     fprintf(stderr,
             "[%s] warning: at upsampfac=%.3g, tol=%.3g would need kernel width ns=%d; "
             "clipping to max %d.\n",
             __func__, upsampfac, (double)eps, ns_theory, MAX_NSPREAD<T>);
-  spopts.nspread = clamp_kernel_ns<T>(ns_theory, upsampfac);
+  spopts.nspread = clamp_kernel_ns(ns_theory, upsampfac, dim, std::is_same_v<T, float>);
   set_kernel_shape_given_ns(spopts, debug); // selects kernel shape params in spopts
   if (debug)
     printf("[%s] eps=%.3g sigma=%.3g: chose ns=%d beta=%.3g\n", __func__, (double)eps,
@@ -102,42 +103,40 @@ template void cufinufft_plan_t<float>::setup_spreadinterp();
 template void cufinufft_plan_t<double>::setup_spreadinterp();
 
 template<typename T>
-std::tuple<CUFINUFFT_BIGINT, T, T> cufinufft_plan_t<T>::set_nhg_type3(T S, T X) const
+std::tuple<std::int64_t, T, T> cufinufft_plan_t<T>::set_nhg_type3(T S, T X) const
 // Choose nf, h, gam given source half-width S and freq half-width X, using this plan's
 // opts/spopts. Shares finufft::common::nhg_type3 with the CPU set_nhg_type3.
 {
   const auto [nf, h, gam] =
       finufft::common::nhg_type3(opts.upsampfac, X, S, spopts.nspread, MAX_NF);
-  return std::make_tuple((CUFINUFFT_BIGINT)nf, T(h), T(gam));
+  return std::make_tuple(nf, T(h), T(gam));
 }
-template std::tuple<CUFINUFFT_BIGINT, float, float>
-cufinufft_plan_t<float>::set_nhg_type3(float, float) const;
-template std::tuple<CUFINUFFT_BIGINT, double, double>
-cufinufft_plan_t<double>::set_nhg_type3(double, double) const;
+template std::tuple<std::int64_t, float, float> cufinufft_plan_t<float>::set_nhg_type3(
+    float, float) const;
+template std::tuple<std::int64_t, double, double> cufinufft_plan_t<double>::set_nhg_type3(
+    double, double) const;
 
 template<typename T> void cufinufft_plan_t<T>::allocate_subprob_state() {
   cuda::std::array<int, 3> binsizes{opts.gpu_binsizex, opts.gpu_binsizey,
                                     opts.gpu_binsizez};
+  using cufinufft::spreadinterp::get_nbins;
+  using cufinufft::spreadinterp::nbins_total;
+  // one int64 count feeds the resizes; every downstream bin index is int
+  const std::int64_t numbins = nbins_total(get_nbins<3>(nf123, binsizes));
 
   switch (opts.gpu_method) {
   case 1: {
     if (opts.gpu_sort) {
-      int numbins = 1;
-      for (int idim = 0; idim < dim; ++idim)
-        numbins *= ceil((T)nf123[idim] / binsizes[idim]);
-      binsize.resize(numbins);
-      binstartpts.resize(numbins);
+      resize_discard(binsize, numbins);
+      resize_discard(binstartpts, numbins);
     }
   } break;
   case 2:
   case 3: {
-    int numbins = 1;
-    for (int idim = 0; idim < dim; ++idim)
-      numbins *= ceil((T)nf123[idim] / binsizes[idim]);
-    numsubprob.resize(numbins);
-    binsize.resize(numbins);
-    binstartpts.resize(numbins);
-    subprobstartpts.resize(numbins + 1);
+    resize_discard(numsubprob, numbins);
+    resize_discard(binsize, numbins);
+    resize_discard(binstartpts, numbins);
+    resize_discard(subprobstartpts, numbins + 1);
   } break;
   case 4: {
     if (dim != 3) {
@@ -154,17 +153,18 @@ template<typename T> void cufinufft_plan_t<T>::allocate_subprob_state() {
       numbins_tot *= numobins * (binsperobin + 2);
     }
 
-    numsubprob.resize(numobins_tot);
-    binsize.resize(numbins_tot);
-    binstartpts.resize(numbins_tot + 1);
-    subprobstartpts.resize(numobins_tot + 1);
+    resize_discard(numsubprob, numobins_tot);
+    resize_discard(binsize, numbins_tot);
+    resize_discard(binstartpts, numbins_tot + 1);
+    resize_discard(subprobstartpts, numobins_tot + 1);
   } break;
   default:
     std::cerr << "[allocate] error: invalid method\n";
     throw finufft::exception(FINUFFT_ERR_METHOD_NOTVALID);
   }
   if (!opts.gpu_spreadinterponly)
-    for (int idim = 0; idim < dim; ++idim) fwkerhalf[idim].resize(nf123[idim] / 2 + 1);
+    for (int idim = 0; idim < dim; ++idim)
+      resize_discard(fwkerhalf[idim], nf123[idim] / 2 + 1);
 }
 template void cufinufft_plan_t<float>::allocate_subprob_state();
 template void cufinufft_plan_t<double>::allocate_subprob_state();
@@ -175,7 +175,15 @@ template<typename T> void cufinufft_plan_t<T>::allocate_nupts() {
 
   switch (opts.gpu_method) {
   case 1: {
-    if (opts.gpu_sort) newsize_sortidx = M;
+    if (opts.gpu_sort) {
+      // bin = nf leaves one bin; do_indexSort then takes the identity path and
+      // sortidx is never touched — skip its M-sized allocation.
+      using cufinufft::spreadinterp::get_nbins;
+      using cufinufft::spreadinterp::nbins_total;
+      const cuda::std::array<int, 3> bs{opts.gpu_binsizex, opts.gpu_binsizey,
+                                        opts.gpu_binsizez};
+      if (nbins_total(get_nbins<3>(nf123, bs)) > 1) newsize_sortidx = M;
+    }
     newsize_idxnupts = M;
   } break;
   case 2:
@@ -195,8 +203,8 @@ template<typename T> void cufinufft_plan_t<T>::allocate_nupts() {
     throw finufft::exception(FINUFFT_ERR_METHOD_NOTVALID);
   }
 
-  if (newsize_sortidx != sortidx.size()) sortidx.resize(newsize_sortidx);
-  if (newsize_idxnupts != idxnupts.size()) idxnupts.resize(newsize_idxnupts);
+  resize_discard(sortidx, newsize_sortidx);
+  resize_discard(idxnupts, newsize_idxnupts);
 }
 template void cufinufft_plan_t<float>::allocate_nupts();
 template void cufinufft_plan_t<double>::allocate_nupts();
@@ -248,6 +256,24 @@ cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, in
             __func__, opts.gpu_maxbatchsize);
     throw finufft::exception(FINUFFT_ERR_INVALID_ARGUMENT);
   }
+  // gpu_maxsubprobsize divides the subprob counts
+  if (opts.gpu_maxsubprobsize < 1) {
+    fprintf(stderr, "[%s] Invalid gpu_maxsubprobsize (%d): should be at least 1.\n",
+            __func__, opts.gpu_maxsubprobsize);
+    throw finufft::exception(FINUFFT_ERR_INVALID_ARGUMENT);
+  }
+  if (opts.gpu_method < 0 || opts.gpu_method > 4) {
+    fprintf(stderr, "[%s] Invalid gpu_method (%d): should be 0 to 4.\n", __func__,
+            opts.gpu_method);
+    throw finufft::exception(FINUFFT_ERR_METHOD_NOTVALID);
+  }
+  for (const int bs : {opts.gpu_binsizex, opts.gpu_binsizey, opts.gpu_binsizez,
+                       opts.gpu_obinsizex, opts.gpu_obinsizey, opts.gpu_obinsizez})
+    if (bs < 0) {
+      fprintf(stderr, "[%s] Invalid gpu bin size (%d): should be 0 (auto) or > 0.\n",
+              __func__, bs);
+      throw finufft::exception(FINUFFT_ERR_BINSIZE_NOTVALID);
+    }
 
   if (!warned_pools && !gpu.memory_pools_supported && opts.gpu_stream != nullptr) {
     fprintf(stderr,
@@ -300,12 +326,12 @@ cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, in
       opts.gpu_method = (type == 1 || type == 3) ? 2 : 1;
     }
     try {
-      cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, &opts);
+      cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, mstu.data(), &opts);
     } catch (const std::runtime_error &e) {
       if (auto_method) {
         // Auto-selection of SM failed, fall back to GM and try again.
         opts.gpu_method = 1;
-        cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, &opts);
+        cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, mstu.data(), &opts);
       } else {
         // User-specified method failed, or the fallback GM method failed.
         fprintf(stderr, "%s, method %d\n", e.what(), opts.gpu_method);
@@ -314,38 +340,56 @@ cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, in
     }
     THROW_IF_CUDA_ERROR();
   }
-  // Bin size and memory info now printed in cufinufft_setup_binsize() (common.cu)
-  // Additional runtime info at debug level 2
-  if (opts.debug >= 2) {
-    printf("[cufinufft] Runtime: grid=(%d,%d,%d), M=%d\n", nf123[0], nf123[1], nf123[2],
-           M);
-  }
 
   // dynamically request the maximum amount of shared memory available
   // for the spreader
 
   if (type == 1 || type == 2) {
+    // int64: set_nf_type12's ceil(upsampfac*ms) can itself exceed CUFINUFFT_BIGINT
+    // (int32) for a single large dimension, so nf123 must stay wide until the MAX_NF
+    // check below.
+    cuda::std::array<std::int64_t, 3> nf123_wide{1, 1, 1};
     if (opts.gpu_spreadinterponly) {
-      // spread/interp grid is precisely the user "mode" sizes, no upsampling
-      for (int idim = 0; idim < dim; ++idim) nf123[idim] = mstu[idim];
+      // spread/interp grid is precisely the user "mode" sizes, no upsampling.
+      for (int idim = 0; idim < dim; ++idim) {
+        // 0 is a valid input, but we need to clamp to 1
+        // otherwise we get a zero-sized array allocation and a segfault later
+        nf123_wide[idim] = std::max<std::int64_t>(mstu[idim], 1);
+      }
       if (opts.debug) {
-        printf("[cufinufft] spreadinterponly mode: (nf1,nf2,nf3) = (%d, %d, %d)\n",
-               nf123[0], nf123[1], nf123[2]);
+        printf("[cufinufft] spreadinterponly mode: (nf1,nf2,nf3) = (%lld, %lld, %lld)\n",
+               (long long)nf123_wide[0], (long long)nf123_wide[1],
+               (long long)nf123_wide[2]);
       }
     } else { // usual NUFFT with fine grid using upsampling
       std::array<int, 3> obinsize{opts.gpu_obinsizex, opts.gpu_obinsizey,
                                   opts.gpu_obinsizez};
       for (int idim = 0; idim < dim; ++idim)
-        set_nf_type12(mstu[idim], &nf123[idim], obinsize[idim]);
+        set_nf_type12(mstu[idim], &nf123_wide[idim], obinsize[idim]);
       if (opts.debug)
-        printf("[cufinufft] (nf1,nf2,nf3) = (%d, %d, %d)\n", nf123[0], nf123[1],
-               nf123[2]);
+        printf("[cufinufft] (nf1,nf2,nf3) = (%lld, %lld, %lld)\n",
+               (long long)nf123_wide[0], (long long)nf123_wide[1],
+               (long long)nf123_wide[2]);
     }
-    nf = nf123[0] * nf123[1] * nf123[2];
+    // Checked multiply: the int64 product can overflow before a MAX_NF comparison
+    // (2^22 * 2^22 * 2^20 = 2^64), so reject each factor past MAX_NF / product.
+    const auto nf_wide = cufinufft::spreadinterp::nf_product_checked(nf123_wide, dim);
+    // Safe to narrow now: nf_wide <= MAX_NF and every factor is positive, so each one is.
+    for (int idim = 0; idim < dim; ++idim)
+      nf123[idim] = CUFINUFFT_BIGINT(nf123_wide[idim]);
+    nf        = CUFINUFFT_BIGINT(nf_wide);
 
     // The choice is L2-aware, so it waits for nf; type 3 stays 0 here and is resolved in
     // setpts, which owns the allocation it bounds (#846).
     batchsize = choose_batchsize<T>(gpu, opts, ntransf, nf);
+    // fwBatch is nf*batchsize; spreadinterponly allocates no fwBatch (it spreads into
+    // the user array one transform at a time), so the cap applies to the allocating path.
+    if (!opts.gpu_spreadinterponly && batchsize > MAX_NF / nf_wide) {
+      fprintf(stderr,
+              "[%s] fwBatch would be bigger than MAX_NF, not attempting malloc!\n",
+              __func__);
+      throw finufft::exception(FINUFFT_ERR_MAXNALLOC);
+    }
     if (opts.debug)
       printf("[cufinufft] batchsize=%d (nf=%d ntransf=%d maxbatchsize=%d)\n", batchsize,
              nf, ntransf, opts.gpu_maxbatchsize);
@@ -373,20 +417,22 @@ cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, in
       // compute up to 3 * NQUAD precomputed values on CPU
       T fseries_precomp_phase[3 * MAX_NQUAD];
       T fseries_precomp_f[3 * MAX_NQUAD];
-      thrust::device_vector<T> d_fseries_precomp_phase(3 * MAX_NQUAD);
-      thrust::device_vector<T> d_fseries_precomp_f(3 * MAX_NQUAD);
+      gpu_scratch<T> d_fseries_precomp_phase(3 * MAX_NQUAD, alloc);
+      gpu_scratch<T> d_fseries_precomp_f(3 * MAX_NQUAD, alloc);
       for (int idim = 0; idim < dim; ++idim)
         precompute_fseries_nodes(nf123[idim], fseries_precomp_f + idim * MAX_NQUAD,
                                  fseries_precomp_phase + idim * MAX_NQUAD);
-      // copy the precomputed data to the device using thrust
-      thrust::copy(fseries_precomp_phase, fseries_precomp_phase + 3 * MAX_NQUAD,
-                   d_fseries_precomp_phase.begin());
-      thrust::copy(fseries_precomp_f, fseries_precomp_f + 3 * MAX_NQUAD,
-                   d_fseries_precomp_f.begin());
+      // copy the precomputed data to the device
+      checkCudaErrors(
+          cudaMemcpyAsync(d_fseries_precomp_phase.data(), fseries_precomp_phase,
+                          sizeof(fseries_precomp_phase), cudaMemcpyHostToDevice, stream));
+      checkCudaErrors(
+          cudaMemcpyAsync(d_fseries_precomp_f.data(), fseries_precomp_f,
+                          sizeof(fseries_precomp_f), cudaMemcpyHostToDevice, stream));
       // the full fseries is done on the GPU here
-      fseries_kernel_compute(dim, nf123, d_fseries_precomp_f.data().get(),
-                             d_fseries_precomp_phase.data().get(), fwkerhalf,
-                             spopts.nspread, stream);
+      fseries_kernel_compute(dim, nf123, d_fseries_precomp_f.data(),
+                             d_fseries_precomp_phase.data(), fwkerhalf, spopts.nspread,
+                             stream);
     }
   }
 }

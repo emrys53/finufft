@@ -45,13 +45,13 @@
 %     opts   optional struct with optional fields controlling the following:
 %     opts.debug:   0 (silent, default), 1 (timing breakdown), 2 (debug info).
 %     opts.spread_debug: spreader: 0 (no text, default), 1 (some), or 2 (lots)
-%     opts.showwarn:  1 (default, warnings appear in stdout), 0 (no warnings)
+%     opts.showwarn:  1 (default, warnings appear on stderr), 0 (no warnings)
 %     opts.spread_sort:  0 (don't sort NU pts), 1 (do), 2 (auto, default)
 %     opts.fftw: FFTW plan mode, 64=FFTW_ESTIMATE (default), 0=FFTW_MEASURE, etc
-%     opts.upsampfac:   sigma.  2.0 (default), or 1.25 (low RAM, smaller FFT)
-%     opts.allow_eps_too_small: 0 (default hard error if tol<epsmach), 1 (clamp and proceed)
+%     opts.upsampfac:   sigma.  0 (auto, default), 2.0 (standard), or 1.25 (low RAM, smaller FFT)
+%     opts.allow_tol_too_small: 0 (default hard error if tol too small), 1 (clamp and proceed)
 %     opts.maxbatchsize:  for ntrans>1 only. max blocking size, or 0 for auto.
-%     opts.nthreads:   number of threads, or 0: use all available (default)
+%     opts.nthreads:   number of threads, or 0: use all physical cores (default)
 %     opts.spread_kerformula: 0 (default), >0 (nonstandard funcs) [experts only]
 %     opts.floatprec: library precision to use, 'double' (default) or 'single'.
 %     for type 1 and 2 only, the following opts fields are also relevant:
@@ -61,9 +61,10 @@
 %     plan            finufft_plan object (opaque pointer)
 %
 % Notes:
-%  * For type 1 and 2, this does the FFTW planning and kernel-FT precomputation.
+%  * For type 1 and 2, this does the FFTW planning and kernel-FT precomputation
+%    (unless opts.upsampfac=0, which defers them to setpts).
 %  * For type 3, this does very little, since the FFT sizes are not yet known.
-%  * Be default all threads are planned; control how many with opts.nthreads.
+%  * By default one thread per core is planned; control how many with opts.nthreads.
 %  * The vectorized (many vector) plan, ie ntrans>1, can be much faster
 %    than repeated calls with the same nonuniform points. Note that here the I/O
 %    data ordering is stacked rather than interleaved. See ../docs/matlab.rst
@@ -261,7 +262,7 @@ finufft(mex_id_, o);
       if isfield(opts,'spread_debug'), opts.spread_debug = double(opts.spread_debug); end
       if isfield(opts,'spreadinterponly'), opts.spreadinterponly = double(opts.spreadinterponly); end
       if isfield(opts,'showwarn'), opts.showwarn = double(opts.showwarn); end
-      if isfield(opts,'allow_eps_too_small'), opts.allow_eps_too_small = double(opts.allow_eps_too_small); end
+      if isfield(opts,'allow_tol_too_small'), opts.allow_tol_too_small = double(opts.allow_tol_too_small); end
       if isfield(opts,'chkbnds')
          warning('FINUFFT:deprecatedOpt', 'FINUFFT chkbnds option is deprecated.');
       end
@@ -426,10 +427,10 @@ finufft(mex_id_, o);
         result = squeeze(reshape(result, [ms mt mu n_trans]));
       elseif plan.type == 3           % adjoint of type 3 has reversed data flow of type 3
         if strcmp(plan.floatprec,'double')
-          mex_id_ = 'c o int = finufft_execute(c i finufft_plan, c o dcomplex[xx], c i dcomplex[])';
+          mex_id_ = 'c o int = finufft_execute_adjoint(c i finufft_plan, c o dcomplex[xx], c i dcomplex[])';
 [ier, result] = finufft(mex_id_, plan, data_in, nj, n_trans);
         else
-          mex_id_ = 'c o int = finufftf_execute(c i finufftf_plan, c o fcomplex[xx], c i fcomplex[])';
+          mex_id_ = 'c o int = finufftf_execute_adjoint(c i finufftf_plan, c o fcomplex[xx], c i fcomplex[])';
 [ier, result] = finufft(mex_id_, plan, data_in, nj, n_trans);
         end
       end

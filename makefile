@@ -69,18 +69,18 @@ DEPS_ROOT := deps
 
 # xsimd header-only dependency repo (VERSION can be a tag or commit)
 XSIMD_URL := https://github.com/xtensor-stack/xsimd.git
-XSIMD_VERSION := 6842624
+XSIMD_VERSION := 14.3.0
 XSIMD_DIR := $(DEPS_ROOT)/xsimd
 
 # POET dispatcher dependency: each release ships one amalgamated header (with
 # the generated poet/version.hpp inlined), so VERSION must be a release tag
-POET_VERSION := v0.0.1
+POET_VERSION := v0.0.3
 POET_DIR := $(DEPS_ROOT)/poet
 POET_URL := https://github.com/flatironinstitute/poet/releases/download/$(POET_VERSION)/poet.hpp
 
 # DUCC sources optional dependency repo
 DUCC_URL := https://github.com/mreineck/ducc.git
-DUCC_VERSION := ducc0_0_39_1
+DUCC_VERSION := ducc0_0_42_0
 DUCC_DIR := $(DEPS_ROOT)/ducc
 # this dummy file used as empty target by make...
 DUCC_COOKIE := $(DUCC_DIR)/.finufft_has_ducc
@@ -166,11 +166,11 @@ PRECISION_OBJS = src/makeplan.o src/setpts.o src/execute.o \
                  src/spreadinterp.o \
                  src/spreadinterp_1d.o src/spreadinterp_2d.o src/spreadinterp_3d.o
 # common objs compiled once for both precisions
-COMMON_OBJS = src/fft.o src/c_interface.o fortran/finufftfort.o
+COMMON_OBJS = src/fft.o src/heuristics.o src/c_interface.o fortran/finufftfort.o
 # all lib dual-precision objs (note DUCC_OBJS empty if unused)
 OBJS = $(SOBJS) $(PRECISION_OBJS) $(PRECISION_OBJS:%.o=%_f.o) $(COMMON_OBJS) $(DUCC_OBJS)
 
-.PHONY: usage lib cufinufft checkgpu examples test perftest spreadtest spreadtestall fortran matlab octave all mex python clean objclean pyclean mexclean wheel docker-wheel gurutime docs web setup setupclean
+.PHONY: usage lib install cufinufft checkgpu examples test perftest spreadtest spreadtestall fortran matlab octave all mex python clean objclean pyclean mexclean wheel docker-wheel gurutime docs web setup setupclean
 
 default: usage
 
@@ -179,6 +179,7 @@ all: test lib examples fortran matlab octave python spreadtest spreadtestsweep p
 usage:
 	@echo "Makefile for FINUFFT. Please specify your task:"
 	@echo " make lib - build the main CPU library (in lib/ and lib-static/)"
+	@echo " make install PREFIX=<dir> - install the CPU library and its headers"
 	@echo " make cufinufft - build the GPU library (needs the CUDA toolkit)"
 	@echo " make checkgpu - compile and run quick GPU math validation tests"
 	@echo " make examples - compile and run all codes in examples/"
@@ -236,6 +237,9 @@ src/spreadinterp.o: src/spreadinterp.cpp include/finufft/spreadinterp.hpp includ
 # files, so make sure we install xsimd before we process any of those files.
 include/finufft/plan.hpp: $(XSIMD_DIR)/include/xsimd/xsimd.hpp $(POET_DIR)/include/poet/poet.hpp
 
+# src/fft.cpp includes ducc headers, so under make -j clone ducc first (no-op for FFTW).
+src/fft.o: $(DUCC_SETUP)
+
 # lib -----------------------------------------------------------------------
 # build library with double/single prec both bundled in...
 lib: $(STATICLIB) $(DYNLIB)
@@ -261,21 +265,35 @@ endif
 # Also note -l libs come after objects, as per modern GCC requirement.
 
 
+# install (GNU make route) ---------------------------------------------------
+PREFIX ?= /usr/local
+PUBLIC_HEADERS = include/finufft.h include/finufft_opts.h include/finufft_errors.h
+install: lib
+	mkdir -p $(PREFIX)/lib $(PREFIX)/include/finufft $(PREFIX)/include/finufft_common
+	cp $(DYNLIB) $(STATICLIB) $(PREFIX)/lib
+	cp $(PUBLIC_HEADERS) $(PREFIX)/include
+	cp include/finufft/finufft_eitherprec.h $(PREFIX)/include/finufft
+	cp include/finufft_common/defines.h $(PREFIX)/include/finufft_common
+	@echo "installed $(LIBNAME) into $(PREFIX)"
+
 # GPU library (cuFINUFFT) ----------------------------------------------------
 # Needs the CUDA toolkit (nvcc + cuFFT); CMake remains the tested route, this
 # mirrors src/cuda/CMakeLists.txt for sites that build with the makefile.
 # Override NVCC/NVARCH (and CXX, used as nvcc's host compiler) in make.inc;
 # see make-platforms/make.inc.{FI,CIMS,nersc_perlmutter} for site examples.
 NVCC ?= nvcc
+CUDA_HOME ?= $(patsubst %/bin/,%,$(dir $(shell command -v $(NVCC))))
 # fat binary by default: no GPU is needed at build time and the result runs on
 # any device the toolkit supports. For one known GPU use eg NVARCH = -arch=sm_80
 NVARCH ?= -arch=all-major
 CUINCL = -Iinclude -Icontrib -I$(POET_DIR)/include -Isrc/cuda
-NVCCFLAGS := -O3 -std=c++17 $(NVARCH) $(CUINCL) -ccbin=$(CXX) --extended-lambda \
+CUDEFS = -DFINUFFT_DLL -Ddll_EXPORTS
+NVCCFLAGS := -O3 -std=c++17 $(NVARCH) $(CUINCL) $(CUDEFS) -ccbin=$(CXX) --extended-lambda \
 	     --extra-device-vectorization -Xcompiler "-fPIC -fvisibility=hidden" $(NVCCFLAGS)
-# pure-host TUs of the GPU lib (no kernels): -x c++ hands them straight to the
-# host compiler, but still with nvcc's include paths (cuda_runtime.h, CCCL)
-CUXXFLAGS := -x c++ -O3 -std=c++17 $(CUINCL) -ccbin=$(CXX) -Xcompiler "-fPIC -fvisibility=hidden" $(CUXXFLAGS)
+# pure-host TUs of the GPU lib (no kernels): the host compiler builds them, as
+# LANGUAGE CXX does in CMake. nvcc -x c++ still defines __CUDACC__, which sends
+# the CCCL headers down their device path and fails to find the device builtins.
+CUXXFLAGS := -O3 -std=c++17 $(CUINCL) $(CUDEFS) -I$(CUDA_HOME)/include -fPIC -fvisibility=hidden $(CUXXFLAGS)
 CULIBS = -lcufft -lcudart
 CULIBNAME = libcufinufft
 CUDYNLIB = lib/$(CULIBNAME).so
@@ -300,7 +318,7 @@ src/cuda/%_3d.o: src/cuda/%_inst.cu $(CUHEADERS)
 src/cuda/%.o: src/cuda/%.cu $(CUHEADERS)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 src/cuda/%.o: src/cuda/%.cpp $(CUHEADERS)
-	$(NVCC) $(CUXXFLAGS) -c $< -o $@
+	$(CXX) $(CUXXFLAGS) -c $< -o $@
 
 cufinufft: $(CUSTATICLIB) $(CUDYNLIB)
 $(CUSTATICLIB): $(CUOBJS)
@@ -366,8 +384,6 @@ test/%f: test/%.cpp $(DYNLIB)
 test/error_handling: test/error_handling.c $(DYNLIB)
 	$(CC) $(CFLAGS) ${LDFLAGS} $< $(ABSDYNLIB) $(LIBSFFT) $(CLINK) -o $@
 # low-level tests that are cleaner if depend on only specific objects...
-# testutils also unit-tests the upsampfac picker (finufft/heuristics.hpp), which pulls
-# in kernel.o/pswf.o symbols; $(SOBJS) is exactly the precision-independent object set.
 test/testutils: test/testutils.cpp $(SOBJS)
 	$(CXX) $(CXXFLAGS) ${LDFLAGS} test/testutils.cpp $(SOBJS) $(LIBS) -o test/testutils
 test/testutilsf: test/testutils.cpp $(SOBJS)
@@ -489,7 +505,7 @@ CMCLOBJS = $(FD)/dirft1d.o $(FD)/dirft2d.o $(FD)/dirft3d.o $(FD)/dirft1df.o $(FD
 FE_DIR = fortran/examples
 FE64 = $(FE_DIR)/simple1d1 $(FE_DIR)/simple1d1_f90 $(FE_DIR)/guru1d1 $(FE_DIR)/guru1d1_adjoint $(FE_DIR)/guru1d2_adjoint $(FE_DIR)/nufft1d_demo $(FE_DIR)/nufft2d_demo $(FE_DIR)/nufft3d_demo $(FE_DIR)/nufft2dmany_demo
 # add the "f" single-prec suffix to all examples except double-prec only ones...
-FE32 := $(filter-out %/simple1d1_f90f %/guru1d1_adjointf, $(FE64:%=%f))
+FE32 := $(filter-out %/simple1d1_f90f, $(FE64:%=%f))
 # list of all fortran examples
 FE = $(FE64) $(FE32)
 

@@ -1,5 +1,6 @@
 // Per-dim instantiation TU: 3D block-gather spread (gpu_method = 4), Ndim = 3.
 
+#include <cstdint>
 #include <cufinufft/spreadinterp.hpp>
 #include <iostream>
 
@@ -281,7 +282,7 @@ void spread_blockgather_3d_launch(const cufinufft_plan_t<T> &d_plan,
 
     const auto launch = [&](auto kernel) {
       //   cufinufft_set_shared_memory(kernel, d_plan);
-      for (int t = 0; t < blksize; t++) {
+      for (std::int64_t t = 0; t < blksize; t++) {
         kernel<<<d_plan.totalnumsubprob, 64, sharedplanorysize, d_plan.stream>>>(
             d_plan, c + t * d_plan.M, fw + t * d_plan.nf);
         THROW_IF_CUDA_ERROR();
@@ -381,15 +382,15 @@ template<typename T> void do_indexSort_blockgather_3d(cufinufft_plan_t<T> &p) {
   int n = numbins[0] * numbins[1] * numbins[2];
   thrust::device_ptr<int> d_ptr(d_binsize);
   thrust::device_ptr<int> d_result(d_binstartpts + 1);
-  thrust::inclusive_scan(thrust::cuda::par.on(stream), d_ptr, d_ptr + n, d_result);
+  thrust::inclusive_scan(p.thrust_policy(), d_ptr, d_ptr + n, d_result);
 
   checkCudaErrors(cudaMemsetAsync(d_binstartpts, 0, sizeof(int), stream));
 
   int totalNUpts;
   checkCudaErrors(cudaMemcpyAsync(&totalNUpts, &d_binstartpts[n], sizeof(int),
                                   cudaMemcpyDeviceToHost, stream));
-  cudaStreamSynchronize(stream);
-  p.idxnupts.resize(totalNUpts);
+  checkCudaErrors(cudaStreamSynchronize(stream));
+  resize_discard(p.idxnupts, totalNUpts);
 
   calc_inverse_of_global_sort_index_ghost<<<(M + 1024 - 1) / 1024, 1024, 0, stream>>>(
       M, bin_size, numobins, binsperobin, d_binstartpts, d_sortidx, p.kxyz,
@@ -416,15 +417,15 @@ template<typename T> void do_indexSort_blockgather_3d(cufinufft_plan_t<T> &p) {
   n        = numobins[0] * numobins[1] * numobins[2];
   d_ptr    = thrust::device_pointer_cast(d_numsubprob);
   d_result = thrust::device_pointer_cast(d_subprobstartpts + 1);
-  thrust::inclusive_scan(thrust::cuda::par.on(stream), d_ptr, d_ptr + n, d_result);
+  thrust::inclusive_scan(p.thrust_policy(), d_ptr, d_ptr + n, d_result);
 
   checkCudaErrors(cudaMemsetAsync(d_subprobstartpts, 0, sizeof(int), stream));
 
   int totalnumsubprob;
   checkCudaErrors(cudaMemcpyAsync(&totalnumsubprob, &d_subprobstartpts[n], sizeof(int),
                                   cudaMemcpyDeviceToHost, stream));
-  cudaStreamSynchronize(stream);
-  p.subprob_to_bin.resize(totalnumsubprob);
+  checkCudaErrors(cudaStreamSynchronize(stream));
+  resize_discard(p.subprob_to_bin, totalnumsubprob);
   map_b_into_subprob_3d_v1<<<(n + 1024 - 1) / 1024, 1024, 0, stream>>>(
       dethrust(p.subprob_to_bin), d_subprobstartpts, d_numsubprob, n);
 

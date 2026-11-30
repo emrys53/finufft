@@ -97,8 +97,8 @@ $     }
 $     else if (strcmp(fname[ifield],"spread_kerformula") == 0) {
 $       oc->spread_kerformula = (int)round(*mxGetPr(mxGetFieldByNumber(om,idx,ifield)));
 $     }
-$     else if (strcmp(fname[ifield],"allow_eps_too_small") == 0) {
-$       oc->allow_eps_too_small = (int)round(*mxGetPr(mxGetFieldByNumber(om,idx,ifield)));
+$     else if (strcmp(fname[ifield],"allow_tol_too_small") == 0) {
+$       oc->allow_tol_too_small = (int)round(*mxGetPr(mxGetFieldByNumber(om,idx,ifield)));
 $     }
 $     else if (strcmp(fname[ifield],"spreadinterponly") == 0) {
 $       oc->spreadinterponly = (int)round(*mxGetPr(mxGetFieldByNumber(om,idx,ifield)));
@@ -203,7 +203,7 @@ classdef finufft_plan < handle
       if isfield(opts,'spread_debug'), opts.spread_debug = double(opts.spread_debug); end
       if isfield(opts,'spreadinterponly'), opts.spreadinterponly = double(opts.spreadinterponly); end
       if isfield(opts,'showwarn'), opts.showwarn = double(opts.showwarn); end
-      if isfield(opts,'allow_eps_too_small'), opts.allow_eps_too_small = double(opts.allow_eps_too_small); end
+      if isfield(opts,'allow_tol_too_small'), opts.allow_tol_too_small = double(opts.allow_tol_too_small); end
       if isfield(opts,'chkbnds')
          warning('FINUFFT:deprecatedOpt', 'FINUFFT chkbnds option is deprecated.');
       end
@@ -352,9 +352,9 @@ classdef finufft_plan < handle
         result = squeeze(reshape(result, [ms mt mu n_trans]));
       elseif plan.type == 3           % adjoint of type 3 has reversed data flow of type 3
         if strcmp(plan.floatprec,'double')
-          # int ier = finufft_execute(finufft_plan plan, output dcomplex[nj, n_trans] result, dcomplex[] data_in);
+          # int ier = finufft_execute_adjoint(finufft_plan plan, output dcomplex[nj, n_trans] result, dcomplex[] data_in);
         else
-          # int ier = finufftf_execute(finufftf_plan plan, output fcomplex[nj, n_trans] result, fcomplex[] data_in);
+          # int ier = finufftf_execute_adjoint(finufftf_plan plan, output fcomplex[nj, n_trans] result, fcomplex[] data_in);
         end
       end
       errhandler(ier);

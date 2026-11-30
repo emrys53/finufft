@@ -1,3 +1,6 @@
+import inspect
+import os
+import re
 import warnings
 
 import pytest
@@ -5,6 +8,7 @@ import pytest
 import numpy as np
 
 from finufft import Plan
+from finufft._interfaces import err_handler
 
 import utils
 
@@ -134,6 +138,20 @@ def test_finufft3_plan(dtype, dim, n_source_pts, n_target_pts, output_arg):
     utils.verify_type3(source_pts, source_coefs, target_pts, target_coefs, eps)
 
 
+def test_err_handler_matches_header():
+    # err_handler's switcher is a hand-kept copy of include/finufft_errors.h
+    # (no build step imports the header into Python); codes must match 1:1.
+    header = os.path.join(
+        os.path.dirname(__file__), "..", "..", "..", "include", "finufft_errors.h"
+    )
+    text = re.sub(r"//.*", "", open(header).read())
+    header_codes = {int(c) for c in re.findall(r"=\s*(\d+),", text)}
+    switcher_codes = {
+        int(c) for c in re.findall(r"^\s*(\d+):", inspect.getsource(err_handler), re.M)
+    }
+    assert switcher_codes == header_codes
+
+
 def test_finufft_plan_errors():
     EPS = type3_eps(np.complex64)
 
@@ -160,7 +178,7 @@ def test_finufft_plan_errors():
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        Plan(1, (8, 8), eps=1e-30, allow_eps_too_small=1)
+        Plan(1, (8, 8), eps=1e-30, allow_tol_too_small=1)
     assert not any("eps tolerance too small" in str(w.message) for w in caught)
 
     with pytest.raises(TypeError, match="does not have the correct dtype"):

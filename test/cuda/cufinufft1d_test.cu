@@ -13,6 +13,8 @@
 
 #include "../utils/dirft1d.hpp"
 #include "../utils/norms.hpp"
+#include "./test.hpp"
+
 #include <cufinufft/contrib/helper_cuda.h>
 #include <cufinufft/cufinufft_plan_t.hpp>
 #include <cufinufft/utils.hpp>
@@ -44,7 +46,7 @@ int run_test(int method, int type, int N1, int M, T tol, T checktol, int iflag,
 
   // Making data
   for (int i = 0; i < M; i++) {
-    x[i] = PI * randm11(); // x in [-pi,pi)
+    x[i] = 3 * PI * randm11(); // beyond [-pi,pi), so the fold is exercised
   }
 
   if (type == 1) {
@@ -152,9 +154,7 @@ int run_test(int method, int type, int N1, int M, T tol, T checktol, int iflag,
   totaltime += milliseconds;
   printf("[time  ] cufinufft destroy:\t\t %.3g s\n", milliseconds / 1000);
 
-  printf("[Method %d] %d U pts to %d NU pts in %.3g s:      %.3g NU pts/s\n",
-         opts.gpu_method, N1, M, totaltime / 1000, M / totaltime * 1000);
-  printf("\t\t\t\t\t(exec-only thoughput: %.3g NU pts/s)\n", M / exec_ms * 1000);
+  print_cuda_status_(type, opts.gpu_method, M, N1, totaltime, exec_ms);
 
   if (type == 1)
     fk = d_fk;
@@ -162,6 +162,8 @@ int run_test(int method, int type, int N1, int M, T tol, T checktol, int iflag,
     c = d_c;
   else if (type == 3)
     fk = d_fk;
+
+  if (M == 0 || N1 == 0) return check_empty_output_((type == 2) ? c : fk);
 
   T rel_error = std::numeric_limits<T>::max();
   if (type == 1) {

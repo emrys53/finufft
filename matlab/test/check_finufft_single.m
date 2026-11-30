@@ -11,7 +11,7 @@ eps     = 1e-4;   % requested accuracy
 o.debug = 0;      % choose 1 for timing breakdown text output
 FFTW_ESTIMATE = bitshift(1,6); o.fftw = FFTW_ESTIMATE;       % or see fftw3.h
 o.upsampfac=0;    % 0 (auto), 2.0 (default), or 1.25 (low-RAM, small-FFT)
-o.allow_eps_too_small = 1;   % single prec can't reach eps at this N; warn, don't throw
+o.allow_tol_too_small = 1;   % single prec can't reach eps at this N; warn, don't throw
 M       = 1e4;    % # of NU pts (in all dims). Kept small to not lose 1d acc.
 N       = 1e4;    % # of modes (approx total, used in all dims).
 
@@ -97,7 +97,6 @@ fe = sum(c.*exp(1i*isign*(s(k)*x+t(k)*y+u(k)*z)));
 fprintf('3D type-3: rel err in f[%d] is %.3g\n',k,abs((fe-f(k))/max(f(:))))
 fprintf('total 3D time: %.3f s\n',toc)
 
-o.many_seq = 0; % 0 simultaneously do nufft on all data (default) or 1 sequentially
 tic; % --------- 2Dmanys
 N1=ceil(2.0*sqrt(N)); N2=round(N/N1);           % pick Fourier mode ranges
 ndata = ceil(1e7/(N1*N2+M));

@@ -22,7 +22,7 @@
 %     ms,mt  number of Fourier modes requested in x & y; each may be even or odd.
 %            In either case the mode range is integers lying in [-m/2, (m-1)/2]
 %     opts   optional struct with optional fields controlling the following:
-%     opts.debug:   0 (silent, default), 1 (timing breakdown), 2 (debug info).
+%     opts.debug:   0 (silent, default), 1 (plan-setup info), 2 (more, incl. shared-mem usage). No timing output.
 %     opts.upsampfac:   sigma.  0.0 (auto, default), or any value >1.0;
 %                       2.0 and 1.25 (low RAM, smaller FFT) are standard.
 %     opts.gpu_method:  0 (auto, default), 1 (GM or GM-sort), 2 (SM).

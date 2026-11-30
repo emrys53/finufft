@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cuComplex.h>
 #include <memory>
 #include <tuple>
@@ -144,13 +145,18 @@ public:
   using Base      = thrust::device_malloc_allocator<T>;
   using pointer   = typename Base::pointer;
   using size_type = typename Base::size_type;
+  using system_type = decltype(thrust::cuda::par_nosync.on(cudaStream_t{}));
 
 private:
   cudaStream_t stream;
   int deviceID;
   bool pool;
+  system_type policy = thrust::cuda::par_nosync.on(stream);
 
 public:
+  // Sets a device_vector's execution stream to the allocator's
+  __host__ __device__ system_type &system() { return policy; }
+
   // Prefer explicit stream; no default ctor needed if you always pass alloc to
   // device_vector
   template<typename U> friend struct ThrustAllocatorAsync;
@@ -183,6 +189,14 @@ public:
 };
 
 template<typename T> using gpu_array = thrust::device_vector<T, ThrustAllocatorAsync<T>>;
+
+// Resize without preserving contents. Avoids an unnecessary copy of data that is about
+// to be erased, but more importantly, avoids such a copy operation occurring on the
+// default stream.
+template<typename T> void resize_discard(gpu_array<T> &arr, std::size_t n) {
+  if (n > arr.capacity()) arr.clear();
+  arr.resize(n);
+}
 
 // Device scratch (RAII, stream-ordered): gpu_array's allocator without
 // thrust::device_vector's value-initialization, for buffers the callee overwrites before
@@ -316,6 +330,10 @@ private:
   ThrustAllocatorAsync<std::byte> alloc{(cudaStream_t)opts.gpu_stream, opts.gpu_device_id,
                                         gpu.memory_pools_supported != 0};
 
+  // Our Thrust policy: allocations and operations on the plan stream.
+  // At each Thrust call site, we should explicitly pass this policy.
+  auto thrust_policy() const { return thrust::cuda::par_nosync(alloc).on(stream); }
+
   // Plan-config invariants — set in the ctor's member-initializer list and
   // never mutated thereafter.
   const int type;
@@ -407,8 +425,13 @@ private:
   // Mirrors CPU FINUFFT_PLAN_T<TF>::setup_spreadinterp(): chooses the kernel width and
   // shape, then fits its coefficients into spopts, nc and horner_coeffs_host. Throws.
   void setup_spreadinterp();
-  void set_nf_type12(CUFINUFFT_BIGINT ms, CUFINUFFT_BIGINT *nf, CUFINUFFT_BIGINT b) const;
-  std::tuple<CUFINUFFT_BIGINT, T, T> set_nhg_type3(T S, T X) const;
+  // nf is int64: ceil(upsampfac*ms) can overflow CUFINUFFT_BIGINT (int32) for a single
+  // large dimension, and makeplan's MAX_NF guard must see the true value before
+  // narrowing.
+  void set_nf_type12(CUFINUFFT_BIGINT ms, std::int64_t *nf, CUFINUFFT_BIGINT b) const;
+  // nf is int64: nhg_type3's nf can overflow CUFINUFFT_BIGINT (int32) for a single large
+  // dimension, and setpts's MAX_NF guard must see the true value before narrowing.
+  std::tuple<std::int64_t, T, T> set_nhg_type3(T S, T X) const;
   void precompute_fseries_nodes(CUFINUFFT_BIGINT nf, T *f, T *phase) const;
 
   // Spread/interp drivers — implementations live in src/cuda/spreadinterp.cu.

@@ -21,6 +21,7 @@ int main(int argc, char *argv[]) {
   double err, errfail = INFINITY, errmax = 0;
   finufft_opts opts;
   FINUFFT_DEFAULT_OPTS(&opts);
+  opts.allow_tol_too_small = 1;
   // opts.fftw = FFTW_MEASURE;  // change from usual FFTW_ESTIMATE
   // opts.spread_max_sp_size = 3e4; // override test
   // opts.spread_nthr_atomic = 15;  // "
@@ -60,9 +61,9 @@ int main(int argc, char *argv[]) {
     unsigned int se = MY_OMP_GET_THREAD_NUM(); // needed for parallel random #s
 #pragma omp for schedule(static, TEST_RANDCHUNK)
     for (BIGINT j = 0; j < M; ++j) {
-      x[j] = PI * randm11r(&se);
-      y[j] = PI * randm11r(&se);
-      z[j] = PI * randm11r(&se);
+      x[j] = 3 * PI * randm11r(&se); // beyond [-pi,pi), so the fold is exercised
+      y[j] = 3 * PI * randm11r(&se);
+      z[j] = 3 * PI * randm11r(&se);
       c[j] = crandm11r(&se);
     }
   }
