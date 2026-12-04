@@ -211,8 +211,6 @@ Like ``spread_thread``, both of the above print a runtime warning when set away 
 
 * ``allow_tol_too_small=1``: this error is never raised. An ``eps`` below machine epsilon is clamped up to it and the transform proceeds at the best achievable accuracy. It may print a warning on stderr (suppressed by ``opts.showwarn=0``).
 
-(The GPU library has no such option: it always clamps and warns on stderr; see :ref:`error codes <error>`.)
-
 
 
 Thread safety options (advanced)

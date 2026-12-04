@@ -56,6 +56,8 @@ Developer notes
 
   With ``upsampfac=0``, ``best_sigma_for_tol`` (``src/heuristics.cpp``) sets the upsampfac. For each kernel width it takes the smallest sigma in [1.25, 2.5] that ``check_sigma`` accepts, and keeps the one with the fewest flops (``flops_type12``, ``flops_type3``). ``ROUND_FAC``, ``kernel_tolfac`` and the factor ``dim`` in the deconvolution estimate are fits.
 
+  cuFINUFFT uses the same functions in the same places: ``check_sigma`` (``src/cuda/setpts.cu``) and ``best_sigma_for_tol`` (``src/cuda/heuristics.cu``, called from setpts), which forms the same per-width candidates but takes the narrowest kernel whose plan fits in free device memory (``estimate_plan_device_bytes``) instead of the fewest flops.
+
 * Continuous Integration (CI). See files for this in ``.github/workflows/``. It currently tests the default ``makefile`` settings in linux, and three other ``make.inc.*`` files covering OSX and Windows (MinGW). CI does not test build the variant OMP=OFF. The dev should test these locally. Likewise, the Julia wrapper is separate and thus not tested in CI. We have added ``JenkinsFile`` for the GPU CI via python wrappers.
 
 * **Installing MWrap**. This is needed only for experts to rebuild the matlab/octave interfaces.

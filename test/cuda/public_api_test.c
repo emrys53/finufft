@@ -51,9 +51,9 @@ int test_float(int M, int N) {
   cudaMemcpy(d_x, x, M * sizeof(float), cudaMemcpyHostToDevice);
   cudaMemcpy(d_c, c, M * sizeof(float _Complex), cudaMemcpyHostToDevice);
 
-  // Make the cufinufft plan for a 1D type-1 transform with six digits of
-  // tolerance.
-  cufinufftf_makeplan(1, 1, modes, 1, 1, 1e-6, &plan, NULL);
+  // Make the cufinufft plan for a 1D type-1 transform with five digits of
+  // tolerance (six is below what float reaches at these sizes).
+  cufinufftf_makeplan(1, 1, modes, 1, 1, 1e-5, &plan, NULL);
 
   // Set the frequencies of the nonuniform points.
   cufinufftf_setpts(plan, M, d_x, NULL, NULL, 0, NULL, NULL, NULL);
@@ -212,7 +212,7 @@ int test_simple_float(int M, int N) {
   cudaMemcpy(d_x, x, M * sizeof(float), cudaMemcpyHostToDevice);
   cudaMemcpy(d_c, c, M * sizeof(float _Complex), cudaMemcpyHostToDevice);
 
-  int rc = cufinufftf1d1(M, d_x, d_c, 1, 1e-6f, modes[0], d_f, NULL);
+  int rc = cufinufftf1d1(M, d_x, d_c, 1, 1e-5f, modes[0], d_f, NULL);
 
   cudaMemcpy(f, d_f, N * sizeof(float _Complex), cudaMemcpyDeviceToHost);
 

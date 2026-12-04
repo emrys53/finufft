@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 #include <cufinufft.h>
+#include <cufinufft/cufinufft_plan_t.hpp> // to read the upsampfac a plan chose
 #include <finufft_errors.h>
 
 constexpr int CUFINUFFT_SUCCESS = 0;
@@ -15,6 +16,40 @@ static int check_rc(const char *label, int got, int expected, int code) {
     return code;
   }
   return 0;
+}
+
+// setpts with no points and free_bytes of device memory left free (0: all of it); a block
+// allocated here holds the rest. -1 if that block cannot be allocated.
+static int setpts_with_free(cufinufft_plan plan, size_t free_bytes) {
+  cudaDeviceSynchronize(); // the memory pool returns what it does not use
+  const size_t avail = GpuCapabilities::query(0).available_device_memory();
+  void *block        = nullptr;
+  if (free_bytes && cudaMalloc(&block, avail - free_bytes) != cudaSuccess) return -1;
+  const int ier = cufinufft_setpts(plan, 0, NULL, NULL, NULL, 0, NULL, NULL, NULL);
+  cudaFree(block);
+  return ier;
+}
+
+// Auto upsampfac: each setpts fits it to the free device memory. Returns -1, skipped, if
+// the device has under 4 GiB free.
+static int memory_checks() {
+  const int64_t N[3] = {200, 200, 200};
+  if (GpuCapabilities::query(0).available_device_memory() < (4ull << 30)) return -1;
+  cufinufft_plan plan;
+  int rc = cufinufft_makeplan(1, 3, N, 1, 1, 1e-12, &plan, NULL);
+  if (rc) return rc;
+  // to read the upsampfac each setpts chose
+  const auto *typed = reinterpret_cast<const cufinufft_plan_t<double> *>(plan);
+
+  rc |= check_rc("auto upsampfac, device free", setpts_with_free(plan, 0), 0, 36);
+  const double sigma_free = typed->opts.upsampfac;
+  rc |= check_rc("auto upsampfac, 1 GiB free", setpts_with_free(plan, 1ull << 30), 0, 37);
+  rc |= check_rc("smaller auto upsampfac at 1 GiB free",
+                 typed->opts.upsampfac < sigma_free, 1, 38);
+  rc |= check_rc("auto upsampfac, 64 MiB free", setpts_with_free(plan, 64ull << 20),
+                 FINUFFT_ERR_ALLOC, 39);
+  cufinufft_destroy(plan);
+  return rc;
 }
 
 int main() {
@@ -60,8 +95,9 @@ int main() {
   if (rc) return rc;
 
   // Insufficient shared memory in 3D: huge binsizes -> expect
-  // FINUFFT_ERR_INSUFFICIENT_SHMEM
+  // FINUFFT_ERR_INSUFFICIENT_SHMEM (upsampfac locked, so makeplan sets the bins)
   cufinufft_default_opts(&opts);
+  opts.upsampfac    = 2.0;
   opts.gpu_method   = 2; // subproblem method uses shared memory
   opts.gpu_binsizex = 1024;
   opts.gpu_binsizey = 1024;
@@ -136,6 +172,26 @@ int main() {
   rc = cufinufftf1d3(1, NULL, NULL, 1, 1e-5f, (int64_t)1e16, NULL, NULL, NULL);
   rc = check_rc("1d3 nk huge", rc, FINUFFT_ERR_NUM_NU_PTS_INVALID, 31);
   if (rc) return rc;
+
+  // tol below eps_mach -> expect FINUFFT_ERR_TOL_TOO_SMALL
+  rc |= check_rc("tol below eps_mach, float, auto upsampfac",
+                 cufinufftf_makeplan(1, 1, N, 1, 1, 1e-8f, &fplan, NULL),
+                 FINUFFT_ERR_TOL_TOO_SMALL, 32);
+  // a locked upsampfac too low for tol -> expect FINUFFT_ERR_TOL_TOO_SMALL at setpts
+  cufinufft_plan dplan = NULL;
+  cufinufft_default_opts(&opts);
+  opts.upsampfac = 1.25;
+  rc |= check_rc("locked 1.25 at tol 1e-12, makeplan",
+                 cufinufft_makeplan(1, 1, N, 1, 1, 1e-12, &dplan, &opts), 0, 34);
+  rc |= check_rc("locked 1.25 at tol 1e-12, setpts",
+                 cufinufft_setpts(dplan, 0, NULL, NULL, NULL, 0, NULL, NULL, NULL),
+                 FINUFFT_ERR_TOL_TOO_SMALL, 35);
+  cufinufft_destroy(dplan);
+  if (rc) return rc;
+
+  rc = memory_checks();
+  if (rc > 0) return rc;
+  if (rc < 0) printf("memory-pressure checks skipped: too little device memory\n");
 
   printf("cufinufft_error_handling: PASS\n");
   return 0;

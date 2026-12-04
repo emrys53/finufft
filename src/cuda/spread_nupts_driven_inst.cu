@@ -93,7 +93,7 @@ void do_spread_nupts_driven(const cufinufft_plan_t<T> &p, const cuda_complex<T> 
 }
 
 template<typename T, int Ndim> void do_indexSort_nupts_driven(cufinufft_plan_t<T> &p) {
-  auto layout = compute_bin_layout<Ndim>(p.opts, p.nf123);
+  auto layout = compute_bin_layout<Ndim>(p.chosen.gpu_binsizes, p.nf123);
   // One bin: the counting sort can only emit an arbitrary intra-bin order,
   // i.e. no order at all. Skip its single-counter atomic hotspot and take the
   // identity, which the GM kernel measures at least as fast.

@@ -59,6 +59,8 @@ class Plan:
                         dimension (for example `(50, 100)`).
         n_trans         (int, optional): number of transforms to compute.
         eps             (float, optional): precision requested (>1e-16).
+                        A tolerance the precision cannot reach at the given
+                        size raises an error.
         isign           (int, optional): if +1, uses the positive sign
                         exponential, otherwise the negative sign; defaults to
                         +1 for type 1 and to -1 for type 2.
@@ -67,8 +69,9 @@ class Plan:
         **kwargs        (optional): additional options corresponding may be
                         specified as keyword arguments. These include
                         upsampling ratio ``upsampfac`` (default ``0.0``, which
-                        picks ``2.0``, or ``1.25`` for a type 3 transform with
-                        ``eps>=1e-9``),
+                        picks the narrowest kernel that meets ``eps`` and fits
+                        in free device memory, with ``upsampfac`` in
+                        [1.25, 2.5]),
                         ``gpu_method`` (1: nonuniform points-driven, 2: shared
                         memory), ``gpu_sort`` (for ``gpu_method == 1``, 0: no
                         sort, 1: sort), ``gpu_device_id`` (GPU

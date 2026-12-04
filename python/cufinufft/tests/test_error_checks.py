@@ -149,3 +149,21 @@ def test_dtype_errors():
 
     with pytest.raises(TypeError, match="Expected complex64 or complex128") as err:
         Plan(1, (8, 8), dtype="float64")
+
+
+@pytest.mark.parametrize("dtype, eps", [(np.complex64, 1e-6), (np.complex128, 1e-15)])
+def test_unachievable_tol_raises(to_gpu, dtype, eps):
+    real_dtype = np.float32 if dtype == np.complex64 else np.float64
+    kxyz = utils.gen_nu_pts(8, dim=2).astype(real_dtype)
+    kxyz_gpu = to_gpu(kxyz)
+
+    plan = Plan(1, (64, 64), eps=eps, dtype=dtype)
+
+    with pytest.raises(RuntimeError, match="Error setting non-uniform points"):
+        plan.setpts(kxyz_gpu[0], kxyz_gpu[1])
+
+
+@pytest.mark.parametrize("dtype, eps", [(np.complex64, 1e-8), (np.complex128, 1e-17)])
+def test_tol_below_machine_eps_raises(dtype, eps):
+    with pytest.raises(RuntimeError, match="Error creating plan"):
+        Plan(1, (64, 64), eps=eps, dtype=dtype)

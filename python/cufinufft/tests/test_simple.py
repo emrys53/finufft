@@ -12,6 +12,8 @@ SHAPES = [(16,), (16, 16), (16, 16, 16)]
 N_TRANS = [(), (1,), (2,)]
 MS = [256, 1024, 4096]
 TOLS = [1e-3, 1e-6]
+# Tightest single-precision tolerance: above the ~1.5e-6 floor at the largest test size.
+TOL_SINGLE = 1e-5
 OUTPUT_ARGS = [False, True]
 
 
@@ -22,6 +24,8 @@ OUTPUT_ARGS = [False, True]
 @pytest.mark.parametrize("tol", TOLS)
 @pytest.mark.parametrize("output_arg", OUTPUT_ARGS)
 def test_simple_type1(to_gpu, to_cpu, dtype, shape, n_trans, M, tol, output_arg):
+    if dtype == np.complex64:
+        tol = max(tol, TOL_SINGLE)
     dim = len(shape)
 
     # Select which function to call based on dimension.
@@ -54,6 +58,8 @@ def test_simple_type1(to_gpu, to_cpu, dtype, shape, n_trans, M, tol, output_arg)
 @pytest.mark.parametrize("tol", TOLS)
 @pytest.mark.parametrize("output_arg", OUTPUT_ARGS)
 def test_simple_type2(to_gpu, to_cpu, dtype, shape, n_trans, M, tol, output_arg):
+    if dtype == np.complex64:
+        tol = max(tol, TOL_SINGLE)
     dim = len(shape)
 
     fun = {1: cufinufft.nufft1d2, 2: cufinufft.nufft2d2, 3: cufinufft.nufft3d2}[dim]
@@ -85,6 +91,8 @@ def test_simple_type2(to_gpu, to_cpu, dtype, shape, n_trans, M, tol, output_arg)
 def test_cufinufft3_simple(
     to_gpu, to_cpu, dtype, dim, n_source_pts, n_target_pts, n_trans, tol, output_arg
 ):
+    if dtype == np.complex64:
+        tol = max(tol, TOL_SINGLE)
 
     fun = {1: cufinufft.nufft1d3, 2: cufinufft.nufft2d3, 3: cufinufft.nufft3d3}[dim]
 

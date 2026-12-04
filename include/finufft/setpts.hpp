@@ -27,9 +27,8 @@ template<typename TF> void FINUFFT_PLAN_T<TF>::check_sigma(double mode_diagonal)
   const int ns           = m.spopts.nspread;
   const double eps_round = rounding_error(eps_mach, mode_diagonal); // cond-num based
   const bool below_floor = (tol < eps_round);
-  const double sigma_min = std::max(min_sigma_for_aliasing_error(tol, dim, type, ns),
-                                    min_sigma_for_deconv_error(tol, dim, ns, eps_mach));
-  if (!below_floor && sigma >= sigma_min) return;
+  const double sigma_min = min_sigma_for_tol(tol, dim, type, ns, eps_mach);
+  if (sigma_meets_tol(tol, dim, type, ns, sigma, mode_diagonal, eps_mach)) return;
   const bool do_throw = !opts.allow_tol_too_small; // opt-in wins
   // an error always speaks; the warning obeys opts.showwarn
   if (!do_throw && !opts.showwarn) return;
@@ -96,11 +95,8 @@ int FINUFFT_PLAN_T<TF>::setpts(BIGINT nj, const TF *xj, const TF *yj, const TF *
       }
     }
 
-    double mode_diagonal = 0.0;
-    for (int idim = 0; idim < dim; ++idim)
-      mode_diagonal += (double)mstu[idim] * mstu[idim];
     // Throws FINUFFT_ERR_TOL_TOO_SMALL if tol is not achievable
-    check_sigma(std::sqrt(mode_diagonal));
+    check_sigma(finufft::common::mode_diagonal(dim, mstu));
 
     m.XYZ   = {xj, yj, zj}; // plan must keep pointers to user's fixed NU pts
     // Invariant: m.padded_ns must equal the runtime mirror of

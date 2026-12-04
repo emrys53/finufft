@@ -43,6 +43,25 @@ void GpuCapabilities::print_classification(int debug_level) const {
          wide_memory_bus() ? "wide" : "narrow");
 }
 
+std::size_t GpuCapabilities::available_device_memory() const {
+  DeviceSwitcher switcher(device_id); // cudaMemGetInfo reads the current device
+  std::size_t free  = 0;
+  std::size_t total = 0;
+  checkCudaErrors(cudaMemGetInfo(&free, &total));
+  std::size_t avail = free;
+  if (memory_pools_supported) {
+    cudaMemPool_t pool;
+    cuuint64_t reserved = 0;
+    cuuint64_t used     = 0;
+    checkCudaErrors(cudaDeviceGetMemPool(&pool, device_id));
+    checkCudaErrors(
+        cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved));
+    checkCudaErrors(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used));
+    avail += reserved - used;
+  }
+  return avail;
+}
+
 namespace cufinufft {
 namespace common {
 using std::max;
@@ -336,8 +355,257 @@ template int choose_batchsize<double>(const GpuCapabilities &, const cufinufft_o
 
 template<typename T> std::size_t cufinufft_plan_t<T>::shared_memory_required() const {
   return cufinufft::common::shared_memory_required<T>(
-      dim, spopts.nspread, opts.gpu_binsizex, opts.gpu_binsizey, opts.gpu_binsizez,
-      opts.gpu_np);
+      dim, spopts.nspread, chosen.gpu_binsizes[0], chosen.gpu_binsizes[1],
+      chosen.gpu_binsizes[2], chosen.gpu_np);
 }
 template std::size_t cufinufft_plan_t<float>::shared_memory_required() const;
 template std::size_t cufinufft_plan_t<double>::shared_memory_required() const;
+
+namespace {
+
+// How much of the free device memory a plan may fill; the rest covers what it cannot
+// count: arrays the caller allocates after setpts, scratch, other users of the device.
+constexpr double MAX_MEMORY_FILL = 0.9;
+
+// The cells of grid nf, or MAX_NF + 1 past MAX_NF (checked before each product), which
+// the callers' check against MAX_NF refuses.
+std::size_t grid_cells(int dim, const std::array<std::int64_t, 3> &nf) {
+  std::size_t cells = 1;
+  for (int idim = 0; idim < dim; ++idim) {
+    if (static_cast<std::size_t>(nf[idim]) > MAX_NF / cells)
+      return static_cast<std::size_t>(MAX_NF) + 1;
+    cells *= static_cast<std::size_t>(nf[idim]);
+  }
+  return cells;
+}
+
+// cuFFT's work area for batch fine grids nf. cuFFT documents at most 8 copies of the
+// grids; measured, it is nothing or one copy, depending on the grid size. Asking cuFFT
+// takes milliseconds, so it is asked only when the documented worst case does not fit in
+// room, the bytes the budget leaves for the work area. The caller has checked nf's
+// product with grid_cells.
+template<typename T>
+std::size_t cufft_work_bytes(int dim, const std::array<std::int64_t, 3> &nf,
+                             std::size_t batch, std::size_t room) {
+  const std::size_t cells = static_cast<std::size_t>(nf[0] * nf[1] * nf[2]);
+  const std::size_t grids = cells * batch * sizeof(cuda_complex<T>);
+  // https://docs.nvidia.com/cuda/archive/12.8.0/cufft/index.html#fourier-transform-setup
+  const std::size_t worst = 8 * grids; // cuFFT's documented worst case
+  if (worst <= room) return worst;     // fits whatever cuFFT needs
+
+  int n[3];
+  for (int idim = 0; idim < dim; ++idim) n[idim] = static_cast<int>(nf[dim - idim - 1]);
+  const int dist   = static_cast<int>(cells);
+  std::size_t work = worst; // the worst case if cuFFT cannot tell
+
+  cufftHandle handle;
+  if (cufftCreate(&handle) == CUFFT_SUCCESS) {
+    if (cufftGetSizeMany(handle, dim, n, n, 1, dist, n, 1, dist, cufft_type<T>(),
+                         static_cast<int>(batch), &work) != CUFFT_SUCCESS)
+      work = worst;
+    cufftDestroy(handle);
+  }
+  return work;
+}
+
+} // namespace
+
+// Peak device bytes of the plan at upsampfac sigma with nj points, exact where that
+// decides the fit in budget. Nothing if the library would refuse the plan (MAX_NF, or the
+// inner type 2's check_sigma).
+template<typename T>
+std::optional<std::size_t> cufinufft_plan_t<T>::estimate_plan_device_bytes(
+    double sigma, int nj, std::size_t budget) const {
+  const int ns = finufft::kernel::kernel_ns_at_sigma(tol, dim, type, sigma,
+                                                     std::is_same_v<T, float>);
+  return type == 3 ? bytes_type3(ns, sigma, nj, budget)
+                   : bytes_type12(ns, sigma, nj, budget);
+}
+template std::optional<std::size_t> cufinufft_plan_t<float>::estimate_plan_device_bytes(
+    double, int, std::size_t) const;
+template std::optional<std::size_t> cufinufft_plan_t<double>::estimate_plan_device_bytes(
+    double, int, std::size_t) const;
+
+// Types 1 and 2: the fine grids, cuFFT's work area and the sort indices of the points.
+// Not counted: the bin and subproblem arrays and fwkerhalf, which the memory past
+// MAX_MEMORY_FILL covers, and what gpu_method 4 adds (ghost copies of the points, a grid
+// rounded to its bins).
+template<typename T>
+std::optional<std::size_t> cufinufft_plan_t<T>::bytes_type12(int ns, double sigma, int nj,
+                                                             std::size_t budget) const {
+  using namespace cufinufft::common;
+  const std::size_t index_bytes = 2 * sizeof(int) * nj; // sortidx, idxnupts
+  if (opts.gpu_spreadinterponly) return index_bytes; // the caller's arrays are the grid
+
+  std::array<std::int64_t, 3> nf{1, 1, 1};
+  for (int idim = 0; idim < dim; ++idim)
+    nf[idim] = finufft::common::fine_grid_len(sigma, mstu[idim], ns);
+  const std::size_t cells = grid_cells(dim, nf);
+
+  const std::size_t batch =
+      choose_batchsize<T>(gpu, opts, ntransf, static_cast<std::int64_t>(cells));
+  if (cells > MAX_NF / batch) return std::nullopt;
+
+  const std::size_t grid_bytes           = cells * batch * sizeof(cuda_complex<T>);
+  const std::size_t grid_and_point_bytes = index_bytes + grid_bytes;
+
+  // does not fit: no need to ask cuFFT
+  if (grid_and_point_bytes > budget) return grid_and_point_bytes;
+  return grid_and_point_bytes +
+         cufft_work_bytes<T>(dim, nf, batch, budget - grid_and_point_bytes);
+}
+
+// Type 3: the two grids, cuFFT's work area, and for each source and each target its
+// coordinates, phase and sort indices. nf is the outer grid the sources are spread to.
+// The suffix 2 marks the inner type 2, whose modes are that grid.
+template<typename T>
+std::optional<std::size_t> cufinufft_plan_t<T>::bytes_type3(int ns, double sigma, int nj,
+                                                            std::size_t budget) const {
+  using namespace finufft::common;
+  using namespace finufft::kernel;
+  using namespace cufinufft::common;
+  constexpr double eps_mach = std::numeric_limits<T>::epsilon();
+  const double sigma2       = inner_upsampfac();
+  const int ns2 = kernel_ns_at_sigma(tol, dim, 2, sigma2, std::is_same_v<T, float>);
+
+  std::array<std::int64_t, 3> nf{1, 1, 1};
+  std::array<std::int64_t, 3> nf2{1, 1, 1};
+  for (int idim = 0; idim < dim; ++idim) {
+    nf[idim] = std::get<0>(
+        nhg_type3(sigma, type3_params.X[idim], type3_params.S[idim], ns, MAX_NF));
+    nf2[idim] = fine_grid_len(sigma2, nf[idim], ns2);
+  }
+  const std::size_t cells  = grid_cells(dim, nf);
+  const std::size_t cells2 = grid_cells(dim, nf2);
+
+  // the inner type 2's check_sigma would refuse
+  if (!sigma_meets_tol(tol, dim, 2, ns2, sigma2, mode_diagonal(dim, nf), eps_mach))
+    return std::nullopt;
+
+  const std::size_t batch =
+      choose_batchsize<T>(gpu, opts, ntransf, static_cast<std::int64_t>(cells));
+  if (std::max(cells, cells2) > MAX_NF / batch) return std::nullopt;
+
+  // kxyzp for the nj sources, STUp for the N targets
+  const std::size_t coordinate_bytes = dim * sizeof(T) * nj + dim * sizeof(T) * N;
+  // prephase for the sources, deconv for the targets
+  const std::size_t phase_bytes =
+      sizeof(cuda_complex<T>) * nj + sizeof(cuda_complex<T>) * N;
+  // sortidx, idxnupts: the outer plan's for the sources, the inner plan's for the targets
+  const std::size_t index_bytes      = 2 * sizeof(int) * nj + 2 * sizeof(int) * N;
+  const std::size_t outer_grid_bytes = cells * batch * sizeof(cuda_complex<T>);
+  const std::size_t inner_grid_bytes = cells2 * batch * sizeof(cuda_complex<T>);
+  // CpBatch is max(nj, inner fine grid) per transform and serves as that grid: here only
+  // the part beyond it
+  const std::size_t cp_batch_bytes = static_cast<std::size_t>(nj) > cells2
+                                         ? (nj - cells2) * batch * sizeof(cuda_complex<T>)
+                                         : 0;
+  const std::size_t grid_and_point_bytes = coordinate_bytes + phase_bytes + index_bytes +
+                                           outer_grid_bytes + inner_grid_bytes +
+                                           cp_batch_bytes;
+  // does not fit: no need to ask cuFFT
+  if (grid_and_point_bytes > budget) return grid_and_point_bytes;
+  return grid_and_point_bytes +
+         cufft_work_bytes<T>(dim, nf2, batch, budget - grid_and_point_bytes);
+}
+
+// Device bytes this plan holds now in its cuFFT work area and in the arrays the estimate
+// counts, which the coming setpts reuses or releases. A type 3 has released its inner
+// plan before the choice, so that memory is already free.
+template<typename T> std::size_t cufinufft_plan_t<T>::device_bytes_held() const {
+  std::size_t work = 0;
+  if (fftplan) cufftGetSize(fftplan.get(), &work);
+  const std::size_t index_bytes =
+      (sortidx.capacity() + idxnupts.capacity()) * sizeof(int);
+  const std::size_t phase_bytes =
+      (prephase.capacity() + deconv.capacity()) * sizeof(cuda_complex<T>);
+  std::size_t coordinate_bytes = 0;
+  for (int idim = 0; idim < dim; ++idim)
+    coordinate_bytes += (kxyzp[idim].capacity() + STUp[idim].capacity()) * sizeof(T);
+  return work + index_bytes + phase_bytes + coordinate_bytes;
+}
+template std::size_t cufinufft_plan_t<float>::device_bytes_held() const;
+template std::size_t cufinufft_plan_t<double>::device_bytes_held() const;
+
+// The auto upsampfac candidate for width ns: the smallest sigma in [MIN_AUTO_UPSAMPFAC,
+// MAX_AUTO_UPSAMPFAC] at which ns meets tol, plus UPSAMPFAC_EDGE_PAD. Nothing if none, or
+// if the float cap would give the plan a narrower width that misses tol there.
+template<typename T>
+std::optional<double> cufinufft_plan_t<T>::auto_sigma_for_ns(int transform_type,
+                                                             int ns) const {
+  using namespace finufft::common;
+  using namespace finufft::kernel;
+  constexpr double eps_mach = std::numeric_limits<T>::epsilon();
+  const double sigma_ns     = std::max(
+      min_sigma_for_tol(tol, dim, transform_type, ns, eps_mach), MIN_AUTO_UPSAMPFAC);
+  if (sigma_ns > MAX_AUTO_UPSAMPFAC) return std::nullopt; // also if infinity
+  const double sigma = sigma_ns + UPSAMPFAC_EDGE_PAD;
+  const int ns_plan =
+      kernel_ns_at_sigma(tol, dim, transform_type, sigma, std::is_same_v<T, float>);
+  if (sigma < min_sigma_for_tol(tol, dim, transform_type, ns_plan, eps_mach))
+    return std::nullopt;
+  return sigma;
+}
+template std::optional<double> cufinufft_plan_t<float>::auto_sigma_for_ns(int, int) const;
+template std::optional<double> cufinufft_plan_t<double>::auto_sigma_for_ns(int,
+                                                                           int) const;
+
+// setpts, auto upsampfac: the narrowest kernel whose plan fits in MAX_MEMORY_FILL of the
+// free memory plus what this plan holds. MAX_AUTO_UPSAMPFAC if no sigma meets tol, the
+// first sigma if the library refuses every one, FINUFFT_ERR_ALLOC if none fits.
+template<typename T> double cufinufft_plan_t<T>::best_sigma_for_tol(int nj) const {
+  using namespace finufft::common;
+  const std::size_t avail  = gpu.available_device_memory() + device_bytes_held();
+  const std::size_t budget = static_cast<std::size_t>(avail * MAX_MEMORY_FILL);
+  const bool show_debug    = opts.debug > 1;
+  double first = std::numeric_limits<double>::infinity(); // the first sigma meeting tol
+  // the least memory one needs; the largest size_t until a sigma gets a byte count
+  std::size_t least = std::numeric_limits<std::size_t>::max();
+
+  for (int ns = MIN_NSPREAD; ns <= MAX_NSPREAD<T>; ++ns) {
+    const auto sigma = auto_sigma_for_ns(type, ns);
+    // continue because sigma is not really monotone in ns
+    if (!sigma) {
+      if (show_debug)
+        printf("[%s] ns=%2d: (no sigma in range meets tol)\n", __func__, ns);
+      continue;
+    }
+    if (show_debug) printf("[%s] ns=%2d: sig=%.3g:\t", __func__, ns, *sigma);
+    if (!std::isfinite(first)) first = *sigma;
+    const auto need = estimate_plan_device_bytes(*sigma, nj, budget);
+    if (!need) { // the library would refuse it
+      if (show_debug) printf("(grid past MAX_NF, or inner t2 cannot meet tol)\n");
+      continue;
+    }
+    if (show_debug)
+      printf("bytes_ns=%.3g (budget %.3g)\n", static_cast<double>(*need),
+             static_cast<double>(budget));
+    if (*need <= budget) return *sigma;
+    least = std::min(least, *need);
+  }
+  // no sigma meets tol: the widest, for check_sigma to report
+  if (least == std::numeric_limits<std::size_t>::max())
+    return std::isfinite(first) ? first : MAX_AUTO_UPSAMPFAC;
+  fprintf(stderr,
+          "[%s] error: plan needs at least %zu bytes of device memory to meet tol=%.3g; "
+          "%zu bytes available, budget %zu bytes.\n",
+          __func__, least, tol, avail, budget);
+  throw finufft::exception(FINUFFT_ERR_ALLOC);
+}
+template double cufinufft_plan_t<float>::best_sigma_for_tol(int) const;
+template double cufinufft_plan_t<double>::best_sigma_for_tol(int) const;
+
+// Auto type 3: the upsampfac its inner type 2 is locked to, the smallest candidate of any
+// width, for the smallest inner grid. MAX_AUTO_UPSAMPFAC if none meets tol, for the inner
+// check_sigma to report.
+template<typename T> double cufinufft_plan_t<T>::inner_upsampfac() const {
+  using namespace finufft::common;
+  std::optional<double> lowest;
+  for (int ns = MIN_NSPREAD; ns <= MAX_NSPREAD<T>; ++ns) {
+    const auto sigma = auto_sigma_for_ns(2, ns);
+    if (sigma && (!lowest || *sigma < *lowest)) lowest = sigma;
+  }
+  return lowest.value_or(MAX_AUTO_UPSAMPFAC);
+}
+template double cufinufft_plan_t<float>::inner_upsampfac() const;
+template double cufinufft_plan_t<double>::inner_upsampfac() const;

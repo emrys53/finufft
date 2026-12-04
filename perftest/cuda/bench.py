@@ -83,7 +83,9 @@ for precision in ["d"]:
     print(f"precision: {precision}")
     for dim in range(1, 2):
         if dim == 1:
-            args["--N1"] = "16777216"
+            # float: 1e4 modes, as perftest/nuffttestnd.sh, since 2^24 modes put the
+            # condition-number floor (about N*eps) at 0.7, refusing every tol (ier=26)
+            args["--N1"] = "16777216" if precision == "d" else "1E4"
         if dim == 2:
             args["--N1"] = "256"
             args["--N2"] = "256"
@@ -95,6 +97,8 @@ for precision in ["d"]:
         max_range = 16 if args["--prec"] == "d" else 7
         if precision == "d" and dim == 3:
             max_range = 6
+        if dim == 1:  # tols above the 1D floor: 1.3e-9 (double, 2^24), 4.2e-4 (float, 1e4)
+            max_range = 9 if precision == "d" else 4
         print(f"dimensions {dim}")
         data = {
             "method": [],

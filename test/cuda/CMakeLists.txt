@@ -61,12 +61,12 @@ function(add_tests PREC REQ_TOL CHECK_TOL UPSAMP)
 
     add_test(
         NAME cufinufft1d3_test_auto_${PREC}_${UPSAMP}
-        COMMAND cufinufft1d_test 0 3 2e3 4e3 ${REQ_TOL} ${CHECK_TOL} ${PREC} ${UPSAMP}
+        COMMAND cufinufft1d_test 0 3 2e2 4e3 ${REQ_TOL} ${CHECK_TOL} ${PREC} ${UPSAMP}
     )
 
     add_test(
         NAME cufinufft1d3_test_GM_${PREC}_${UPSAMP}
-        COMMAND cufinufft1d_test 1 3 2e3 4e3 ${REQ_TOL} ${CHECK_TOL} ${PREC} ${UPSAMP}
+        COMMAND cufinufft1d_test 1 3 2e2 4e3 ${REQ_TOL} ${CHECK_TOL} ${PREC} ${UPSAMP}
     )
 
     add_test(
@@ -224,6 +224,8 @@ add_test(NAME cufinufft_makeplan COMMAND test_makeplan)
 add_test(NAME cufinufft_max_nf COMMAND test_max_nf)
 add_test(NAME cufinufft_bin_counts COMMAND test_bin_counts)
 add_test(NAME cufinufft_error_handling COMMAND cufinufft_error_handling)
+# It occupies device memory to test the memory-limited choice: no GPU test beside it.
+set_tests_properties(cufinufft_error_handling PROPERTIES RUN_SERIAL TRUE)
 add_test(NAME cufinufft_heuristics COMMAND cufinufft_heuristics_test)
 add_test(NAME cufinufft_math_test COMMAND cufinufft_math_test)
 add_test(NAME cufinufft_simple_test COMMAND cufinufft_simple_test)
@@ -241,7 +243,7 @@ add_test(
 )
 add_test(
     NAME cufinufft1dspreadinterponly_float_test
-    COMMAND cufinufft1dspreadinterponly_test 1e3 1e6 1e-5 1e-4 f 1.25
+    COMMAND cufinufft1dspreadinterponly_test 1e3 1e6 7e-5 1e-4 f 1.25
 )
 
 add_tests(float 1e-4 2e-3 2.0)

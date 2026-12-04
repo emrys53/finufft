@@ -61,8 +61,7 @@ double FINUFFT_PLAN_T<TF>::flops_type3(int ns, double sigma,
     nf[idim] = (double)std::get<0>(nhg_type3(sigma, m.t3P.X[idim], S[idim], ns, MAX_NF));
   const double sigma2 = best_sigma_for_tol(2, nf, true); // best sigma for the inner t2
   if (!std::isfinite(sigma2)) return std::numeric_limits<double>::infinity();
-  const int ns2 = clamp_kernel_ns(theoretical_kernel_ns(m.tol, dim, 2, sigma2), sigma2,
-                                  dim, is_float);
+  const int ns2 = kernel_ns_at_sigma(m.tol, dim, 2, sigma2, is_float);
   return spread_flops(is_float, (double)m.nj, ns, dim) + flops_type12(ns2, sigma2, nf);
 }
 
@@ -96,8 +95,7 @@ double FINUFFT_PLAN_T<TF>::best_sigma_for_tol(
   // The main CPU cost model as inline func to be used in ns loop below...
   auto compute_flops      = [&](double sigma_ns) {
     // price the ns the plan will use at sigma_ns, as setup_spreadinterp sets it
-    const int ns_plan = clamp_kernel_ns(theoretical_kernel_ns(tol, dim, type, sigma_ns),
-                                        sigma_ns, dim, is_float);
+    const int ns_plan = kernel_ns_at_sigma(tol, dim, type, sigma_ns, is_float);
     return type == 3 ? flops_type3(ns_plan, sigma_ns, nmodes)
                      : flops_type12(ns_plan, sigma_ns, nmodes);
   };

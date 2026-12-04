@@ -28,8 +28,7 @@ template<typename T, int ndim> struct subprob_block_info {
 template<typename T, int ndim>
 __device__ __forceinline__ subprob_block_info<T, ndim> compute_subprob_block_info(
     const cufinufft_gpu_data<T> &p, int subpidx) {
-  cuda::std::array<int, 3> binsizes{p.opts.gpu_binsizex, p.opts.gpu_binsizey,
-                                    p.opts.gpu_binsizez};
+  const auto binsizes   = p.chosen.gpu_binsizes;
   auto nbins            = get_nbins<ndim>(p.nf123, binsizes);
   const int bidx        = loadReadOnly(p.subprob_to_bin + subpidx);
   const int binsubp_idx = subpidx - loadReadOnly(p.subprobstartpts + bidx);
@@ -43,7 +42,7 @@ __device__ __forceinline__ subprob_block_info<T, ndim> compute_subprob_block_inf
 }
 
 // Host-side bin-layout bundle used by indexSort_nupts_driven and
-// indexSort_subprob_and_OD. Same three values are derived from p.opts and
+// indexSort_subprob_and_OD. Same three values are derived from p.chosen and
 // p.nf123 in both places.
 struct bin_layout {
   cuda::std::array<int, 3> binsizes;
@@ -52,10 +51,8 @@ struct bin_layout {
 };
 
 template<int Ndim>
-inline bin_layout compute_bin_layout(const cufinufft_opts &opts,
+inline bin_layout compute_bin_layout(const cuda::std::array<int, 3> &binsizes,
                                      const cuda::std::array<CUFINUFFT_BIGINT, 3> &nf123) {
-  cuda::std::array<int, 3> binsizes{opts.gpu_binsizex, opts.gpu_binsizey,
-                                    opts.gpu_binsizez};
   auto nbins               = get_nbins<Ndim>(nf123, binsizes);
   const std::int64_t total = nbins_total(nbins);
   return {binsizes, nbins, total};

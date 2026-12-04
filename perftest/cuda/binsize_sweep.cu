@@ -150,10 +150,10 @@ BenchResult run_benchmark(int dim, int type, int method, double tol, int64_t N, 
 
   if (ier != 0) {
     result.ns        = plan_internal->spopts.nspread;
-    result.binsize_x = plan_internal->opts.gpu_binsizex;
-    result.binsize_y = plan_internal->opts.gpu_binsizey;
-    result.binsize_z = plan_internal->opts.gpu_binsizez;
-    result.np        = plan_internal->opts.gpu_np;
+    result.binsize_x = plan_internal->chosen.gpu_binsizes[0];
+    result.binsize_y = plan_internal->chosen.gpu_binsizes[1];
+    result.binsize_z = plan_internal->chosen.gpu_binsizes[2];
+    result.np        = plan_internal->chosen.gpu_np;
     result.valid     = false;
     result.error_msg = "setpts failed: " + to_string(ier);
     results.push_back(result);
@@ -166,10 +166,10 @@ BenchResult run_benchmark(int dim, int type, int method, double tol, int64_t N, 
                           thrust::raw_pointer_cast(d_fk.data()));
   if (ier != 0) {
     result.ns        = plan_internal->spopts.nspread;
-    result.binsize_x = plan_internal->opts.gpu_binsizex;
-    result.binsize_y = plan_internal->opts.gpu_binsizey;
-    result.binsize_z = plan_internal->opts.gpu_binsizez;
-    result.np        = plan_internal->opts.gpu_np;
+    result.binsize_x = plan_internal->chosen.gpu_binsizes[0];
+    result.binsize_y = plan_internal->chosen.gpu_binsizes[1];
+    result.binsize_z = plan_internal->chosen.gpu_binsizes[2];
+    result.np        = plan_internal->chosen.gpu_np;
     result.valid     = false;
     result.error_msg = "execute failed: " + to_string(ier);
     results.push_back(result);
@@ -194,10 +194,10 @@ BenchResult run_benchmark(int dim, int type, int method, double tol, int64_t N, 
 
   // Record result
   result.ns           = plan_internal->spopts.nspread;
-  result.binsize_x    = plan_internal->opts.gpu_binsizex;
-  result.binsize_y    = plan_internal->opts.gpu_binsizey;
-  result.binsize_z    = plan_internal->opts.gpu_binsizez;
-  result.np           = plan_internal->opts.gpu_np;
+  result.binsize_x    = plan_internal->chosen.gpu_binsizes[0];
+  result.binsize_y    = plan_internal->chosen.gpu_binsizes[1];
+  result.binsize_z    = plan_internal->chosen.gpu_binsizes[2];
+  result.np           = plan_internal->chosen.gpu_np;
   result.exec_time_ms = elapsed_ms;
   result.throughput   = throughput;
   result.valid        = true;

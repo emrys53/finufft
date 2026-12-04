@@ -14,7 +14,7 @@ import cufinufft
 N1, N2 = 59, 61                 # Size of uniform grid
 M = 100                         # Number of nonuniform points
 n_transf = 2                    # Number of input arrays
-eps = 1e-6                      # Requested tolerance
+eps = 1e-5                      # Requested tolerance
 dtype = np.float32              # Datatype (real)
 complex_dtype = np.complex64    # Datatype (complex)
 # fmt: on

@@ -22,7 +22,7 @@ int main() {
   constexpr int N2      = 256;
   constexpr int ntransf = 2;     // how many stacked transforms to do
   constexpr int iflag   = 1;     // sign of i in the transform math definition
-  constexpr float tol   = 1e-6f; // desired accuracy
+  constexpr float tol   = 1e-4f; // desired accuracy
   mt19937 rng(12345);
   uniform_real_distribution<float> upi(-PI, PI), u1(-1.0f, 1.0f);
   vector<float> x(M), y(M);

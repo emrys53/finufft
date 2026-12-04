@@ -26,25 +26,29 @@ int main() {
   // nf = upsampfac*ms = 2^22, 2^22, 2^20: each nf fits int32, their product overflows
   // int64. The mode counts stay small because the C API caps ms*mt*mu at int32.
   const int64_t N64[3] = {1024, 1024, 256};
+  // upsampfac 2.0, as the overflows above assume: the auto choice may pick a smaller one
+  cufinufft_opts opts2;
+  cufinufft_default_opts(&opts2);
+  opts2.upsampfac = 2.0;
 
   {
     cufinufftf_plan plan;
-    assert(cufinufftf_makeplan(type, 1, N1, iflag, ntransf, 1e-5f, &plan, NULL) ==
+    assert(cufinufftf_makeplan(type, 1, N1, iflag, ntransf, 1e-5f, &plan, &opts2) ==
            FINUFFT_ERR_MAXNALLOC);
   }
   {
     cufinufft_plan plan;
-    assert(cufinufft_makeplan(type, 1, N1, iflag, ntransf, 1e-5, &plan, NULL) ==
+    assert(cufinufft_makeplan(type, 1, N1, iflag, ntransf, 1e-5, &plan, &opts2) ==
            FINUFFT_ERR_MAXNALLOC);
   }
   {
     cufinufftf_plan plan;
-    assert(cufinufftf_makeplan(type, 3, N3, iflag, ntransf, 1e-5f, &plan, NULL) ==
+    assert(cufinufftf_makeplan(type, 3, N3, iflag, ntransf, 1e-5f, &plan, &opts2) ==
            FINUFFT_ERR_MAXNALLOC);
   }
   {
     cufinufft_plan plan;
-    assert(cufinufft_makeplan(type, 3, N3, iflag, ntransf, 1e-5, &plan, NULL) ==
+    assert(cufinufft_makeplan(type, 3, N3, iflag, ntransf, 1e-5, &plan, &opts2) ==
            FINUFFT_ERR_MAXNALLOC);
   }
   {
@@ -109,6 +113,7 @@ int main() {
     opts.gpu_spreadinterponly = 1;
     opts.gpu_sort             = 0;
     opts.gpu_maxbatchsize     = 2;
+    opts.upsampfac            = 2.0; // locked, so makeplan plans
     cufinufft_plan plan;
     const int ier = cufinufft_makeplan(2, 1, Nio, iflag, 2, 1e-5, &plan, &opts);
     assert(ier != FINUFFT_ERR_MAXNALLOC);

@@ -127,7 +127,7 @@ void do_spread_subprob(const cufinufft_plan_t<T> &p, const cuda_complex<T> *c,
 }
 
 template<typename T, int Ndim> void do_indexSort_subprob_and_OD(cufinufft_plan_t<T> &p) {
-  auto layout                  = compute_bin_layout<Ndim>(p.opts, p.nf123);
+  auto layout                  = compute_bin_layout<Ndim>(p.chosen.gpu_binsizes, p.nf123);
   auto &nbins                  = layout.nbins;
   const std::int64_t nbins_tot = layout.nbins_tot;
   auto &binsizes               = layout.binsizes;

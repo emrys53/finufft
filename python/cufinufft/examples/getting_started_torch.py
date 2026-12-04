@@ -4,6 +4,8 @@ import torch
 
 import cufinufft
 
+torch.set_default_dtype(torch.float64)  # double, as the other getting_started examples
+
 # number of nonuniform points
 M = 100000
 

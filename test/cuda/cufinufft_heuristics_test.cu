@@ -227,9 +227,11 @@ std::vector<cuc> run_type2_float(int method, int binsizex, int64_t nmodes1,
   cufinufft_default_opts(&o);
   o.gpu_method            = method;
   o.gpu_binsizex          = binsizex;
+  o.upsampfac             = 2.0; // the nf below
   const int64_t nmodes[3] = {nmodes1, 1, 1};
   cufinufftf_plan p{};
-  assert(cufinufftf_makeplan(2, 1, nmodes, 1, 1, 1e-4f, &p, &o) == 0);
+  // 2^24 float modes: tol above the 0.7 floor; the bin index does not depend on ns
+  assert(cufinufftf_makeplan(2, 1, nmodes, 1, 1, 0.75f, &p, &o) == 0);
   const int64_t M = (int64_t)x.size();
   float *dx       = nullptr;
   cuc *dc = nullptr, *dfk = nullptr;

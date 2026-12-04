@@ -50,6 +50,10 @@ int main() {
   const float tol    = 1e-5;
   const int ntransf  = 1;
   const int64_t N[3] = {10, 20, 15};
+  // upsampfac locked, so makeplan plans (an automatic one is chosen in setpts)
+  cufinufft_opts locked;
+  cufinufft_default_opts(&locked);
+  locked.upsampfac = 2.0;
 
   // Dimension failure
   {
@@ -66,14 +70,14 @@ int main() {
     const int ntransf = 1;
 
     // nice input should succeed
-    assert(cufinufftf_makeplan(type, dim, N, iflag, ntransf, tol, &plan, NULL) == 0);
+    assert(cufinufftf_makeplan(type, dim, N, iflag, ntransf, tol, &plan, &locked) == 0);
     cufinufftf_destroy(plan);
     cudaDeviceSynchronize();
 
     // Ignore higher dims, even if invalid
     {
       int64_t N[3] = {10, 0, 15};
-      assert(cufinufftf_makeplan(type, dim, N, iflag, ntransf, tol, &plan, NULL) == 0);
+      assert(cufinufftf_makeplan(type, dim, N, iflag, ntransf, tol, &plan, &locked) == 0);
       cufinufftf_destroy(plan);
       cudaDeviceSynchronize();
     }
@@ -81,7 +85,7 @@ int main() {
     // Zero modes are a valid empty mode set (issue #947)
     {
       int64_t N[3] = {0, 20, 15};
-      assert(cufinufftf_makeplan(type, dim, N, iflag, ntransf, tol, &plan, NULL) == 0);
+      assert(cufinufftf_makeplan(type, dim, N, iflag, ntransf, tol, &plan, &locked) == 0);
       cufinufftf_destroy(plan);
       cudaDeviceSynchronize();
     }
@@ -128,14 +132,14 @@ int main() {
 
   {
     const int dim = 2;
-    assert(cufinufftf_makeplan(type, dim, N, iflag, ntransf, tol, &plan, NULL) == 0);
+    assert(cufinufftf_makeplan(type, dim, N, iflag, ntransf, tol, &plan, &locked) == 0);
     cudaDeviceSynchronize();
 
     cufinufftf_destroy(plan);
 
     {
       int64_t N[3] = {10, 0, 1};
-      assert(cufinufftf_makeplan(type, dim, N, iflag, ntransf, tol, &plan, NULL) == 0);
+      assert(cufinufftf_makeplan(type, dim, N, iflag, ntransf, tol, &plan, &locked) == 0);
       cufinufftf_destroy(plan);
       cudaDeviceSynchronize();
     }
@@ -203,13 +207,13 @@ int main() {
 
   {
     const int dim = 3;
-    assert(cufinufftf_makeplan(type, dim, N, iflag, ntransf, tol, &plan, NULL) == 0);
+    assert(cufinufftf_makeplan(type, dim, N, iflag, ntransf, tol, &plan, &locked) == 0);
     cufinufftf_destroy(plan);
     cudaDeviceSynchronize();
 
     {
       int64_t N[3] = {10, 15, 0};
-      assert(cufinufftf_makeplan(type, dim, N, iflag, ntransf, tol, &plan, NULL) == 0);
+      assert(cufinufftf_makeplan(type, dim, N, iflag, ntransf, tol, &plan, &locked) == 0);
       cufinufftf_destroy(plan);
       cudaDeviceSynchronize();
     }

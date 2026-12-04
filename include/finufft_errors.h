@@ -24,7 +24,8 @@ enum {
   FINUFFT_ERR_TYPE_NOTVALID          = 10,
       // transform type invalid (must be 1, 2, or 3)
   FINUFFT_ERR_ALLOC                  = 11,
-      // general internal memory allocation failure
+      // general internal memory allocation failure. The GPU library also returns it
+      // when no auto-chosen upsampfac lets the plan fit in free device memory.
   FINUFFT_ERR_DIM_NOTVALID           = 12,
       // dimension invalid (must be 1, 2, or 3)
   FINUFFT_ERR_NDATA_NOTVALID         = 14,
@@ -58,7 +59,7 @@ enum {
       // in working precision, due to rounding errors or condition number of problem.
       // See Troubleshooting section of docs. If you know what you are doing, disable
       // the raising of this by setting opts.allow_tol_too_small=1. A warning is still
-      // given.
+      // given. The GPU library has no such option and always raises it.
   FINUFFT_ERR_PSWF_SETUP             = 27,
       // iteration inside the setup code for the PSWF function evaluator failed
       // to converge.

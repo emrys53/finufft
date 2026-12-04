@@ -29,7 +29,7 @@ def test():
     M = 6136781                     # Number of nonuniform points
     n_transf = 1                    # Number of nuffts to perform per batch
     n_tot = 32                      # Number of batches to execute
-    eps = 1e-5                      # Requested tolerance
+    eps = 1e-4                      # Requested tolerance
     dtype = np.float32              # Datatype (real)
     complex_dtype = np.complex64    # Datatype (complex)
     # fmt: on

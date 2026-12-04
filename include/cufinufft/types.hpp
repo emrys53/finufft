@@ -6,6 +6,7 @@
 #include <finufft_common/common.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cuComplex.h>
 #include <cuda_runtime.h>
@@ -114,6 +115,10 @@ struct GpuCapabilities {
 
   // Defined in heuristics.cu: keeps <cstdio> out of this header.
   void print_classification(int debug_level) const;
+
+  // Free device bytes, plus what the memory pool holds reserved but unused; read at each
+  // call, unlike the attributes above. Defined in heuristics.cu.
+  std::size_t available_device_memory() const;
 };
 
 #endif

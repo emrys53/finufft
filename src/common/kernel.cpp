@@ -114,6 +114,11 @@ int clamp_kernel_ns(int ns, double upsampfac, int dim, bool is_float) {
   return ns;
 }
 
+int kernel_ns_at_sigma(double tol, int dim, int type, double upsampfac, bool is_float) {
+  return clamp_kernel_ns(theoretical_kernel_ns(tol, dim, type, upsampfac), upsampfac, dim,
+                         is_float);
+}
+
 void set_kernel_shape_given_ns(finufft_spread_opts &spopts, int debug) {
   // Writes kernel shape parameter(s) (beta,...), into spopts, given previously-set
   // kernel info fields in spopts, principally: nspread, upsampfac, kerformula.
@@ -229,6 +234,17 @@ double min_sigma_for_deconv_error(double tol, int dim, int ns, double eps_mach) 
   if (!(v > 0.0)) return std::numeric_limits<double>::infinity(); // unachievable
   const double q = std::min(std::sqrt(v), 1.0);                   // implements (5)
   return 1.0 / (q * (2.0 - q));                                   // implements (6)
+}
+
+double min_sigma_for_tol(double tol, int dim, int type, int ns, double eps_mach) {
+  return std::max(min_sigma_for_aliasing_error(tol, dim, type, ns),
+                  min_sigma_for_deconv_error(tol, dim, ns, eps_mach));
+}
+
+bool sigma_meets_tol(double tol, int dim, int type, int ns, double sigma,
+                     double mode_diagonal, double eps_mach) {
+  return tol >= common::rounding_error(eps_mach, mode_diagonal) &&
+         sigma >= min_sigma_for_tol(tol, dim, type, ns, eps_mach);
 }
 
 } // namespace finufft::kernel

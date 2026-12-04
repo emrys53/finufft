@@ -107,16 +107,17 @@ void spread_output_driven_launch(const cufinufft_plan_t<T> &d_plan,
   for (int idim = 0; idim < ndim; ++idim) bufsz *= ns;
 
   const auto sharedplanorysize = d_plan.shared_memory_required();
-  const int nthreads           = std::min(256, std::max(bufsz, d_plan.opts.gpu_np));
+  const int nthreads           = std::min(256, std::max(bufsz, d_plan.chosen.gpu_np));
 
   const auto launch = [&](auto kernel) {
     cufinufft_set_shared_memory(kernel, d_plan);
     cudaFuncSetSharedMemConfig(kernel, cudaSharedMemBankSizeEightByte);
     THROW_IF_CUDA_ERROR();
     for (std::int64_t t = 0; t < blksize; t++) {
-      kernel<<<d_plan.totalnumsubprob, std::min(256, std::max(bufsz, d_plan.opts.gpu_np)),
-               sharedplanorysize, d_plan.stream>>>(
-          d_plan, c + t * d_plan.M, fw + t * d_plan.nf, d_plan.opts.gpu_np);
+      kernel<<<d_plan.totalnumsubprob,
+               std::min(256, std::max(bufsz, d_plan.chosen.gpu_np)), sharedplanorysize,
+               d_plan.stream>>>(d_plan, c + t * d_plan.M, fw + t * d_plan.nf,
+                                d_plan.chosen.gpu_np);
       THROW_IF_CUDA_ERROR();
     }
   };

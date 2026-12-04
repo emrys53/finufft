@@ -44,6 +44,7 @@ public:
 
   cufftHandle get() const noexcept { return handle_; }
   cufftHandle *for_creation() noexcept { return &handle_; }
+  void reset(); // destroys the plan, if any
   explicit operator bool() const noexcept { return handle_ != 0; }
   void set_device_id(int id) noexcept { device_id_ = id; }
 
@@ -55,6 +56,15 @@ private:
 // Forward declarations for friend templates.
 template<typename T> struct cufinufft_plan_t;
 template<typename T> struct cufinufft_gpu_data;
+
+// The spread/interp method and bin sizes a plan uses. setup_spreadinterp chooses them
+// where the caller's opts say 0 (auto); opts itself keeps what the caller asked for.
+struct cufinufft_spreadinterp_choice {
+  int gpu_method;
+  cuda::std::array<int, 3> gpu_binsizes;
+  cuda::std::array<int, 3> gpu_obinsizes;
+  int gpu_np;
+};
 
 namespace cufinufft {
 namespace spreadinterp {
@@ -192,9 +202,15 @@ template<typename T> using gpu_array = thrust::device_vector<T, ThrustAllocatorA
 
 // Resize without preserving contents. Avoids an unnecessary copy of data that is about
 // to be erased, but more importantly, avoids such a copy operation occurring on the
-// default stream.
+// default stream. When the size changes, frees the old buffer first (thrust has no direct
+// free; shrink_to_fit on the empty vector releases it), so old and new are never held
+// together, a smaller size gives memory back, and the capacity is always exactly n, as
+// the memory estimate assumes.
 template<typename T> void resize_discard(gpu_array<T> &arr, std::size_t n) {
-  if (n > arr.capacity()) arr.clear();
+  if (n != arr.capacity()) {
+    arr.clear();
+    arr.shrink_to_fit();
+  }
   arr.resize(n);
 }
 
@@ -255,6 +271,7 @@ template<typename T> struct cufinufft_plan_t {
   // directly, mirroring the FINUFFT_PLAN_T (CPU) convention of public `opts`.
   cufinufft_opts opts;
   finufft_spread_opts spopts;
+  cufinufft_spreadinterp_choice chosen{};
 
   // Must precede `alloc` below, which reads it.
   GpuCapabilities gpu;
@@ -342,6 +359,8 @@ private:
   const int iflag;
   const T tol;
 
+  // true if user specified upsampfac != 0, prevents auto update
+  bool upsamp_locked                          = false;
   CUFINUFFT_BIGINT M                          = 0;
   cuda::std::array<CUFINUFFT_BIGINT, 3> nf123 = {0, 0, 0};
   cuda::std::array<CUFINUFFT_BIGINT, 3> mstu  = {0, 0, 0};
@@ -423,8 +442,25 @@ private:
   // Helpers migrated from free functions in cufinufft::common / cufinufft::utils.
   // Use this->opts and this->spopts; called only from plan setup.
   // Mirrors CPU FINUFFT_PLAN_T<TF>::setup_spreadinterp(): chooses the kernel width and
-  // shape, then fits its coefficients into spopts, nc and horner_coeffs_host. Throws.
+  // shape, then fits its coefficients into spopts, nc and horner_coeffs_host. Then
+  // chooses the GPU method and bin sizes into chosen. Throws.
   void setup_spreadinterp();
+  // Refuses a tol this plan cannot meet.
+  void check_sigma(double mode_diagonal) const;
+  // The planning that depends on upsampfac, in two steps: setup_spreadinterp, then this.
+  void init_grid_kerFT_FFT();
+  bool choose_upsampfac(int nj);
+  // Auto upsampfac, in heuristics.cu.
+  double best_sigma_for_tol(int nj) const;
+  double inner_upsampfac() const;
+  std::optional<double> auto_sigma_for_ns(int transform_type, int ns) const;
+  std::optional<std::size_t> estimate_plan_device_bytes(double sigma, int nj,
+                                                        std::size_t budget) const;
+  std::optional<std::size_t> bytes_type12(int ns, double sigma, int nj,
+                                          std::size_t budget) const;
+  std::optional<std::size_t> bytes_type3(int ns, double sigma, int nj,
+                                         std::size_t budget) const;
+  std::size_t device_bytes_held() const;
   // nf is int64: ceil(upsampfac*ms) can overflow CUFINUFFT_BIGINT (int32) for a single
   // large dimension, and makeplan's MAX_NF guard must see the true value before
   // narrowing.
@@ -562,6 +598,7 @@ private:
 template<typename T> struct cufinufft_gpu_data {
   cufinufft_opts opts;
   finufft_spread_opts spopts;
+  cufinufft_spreadinterp_choice chosen;
 
   // Piecewise-Horner kernel coefficients, in eval_kernel_vec_horner's layout (see
   // cufinufft_plan_t::horner_coeffs_host). Keep the table in this struct: a by-value
@@ -617,9 +654,9 @@ template<typename T> struct cufinufft_gpu_data {
 
   cufinufft_gpu_data() = delete;
   cufinufft_gpu_data(const cufinufft_plan_t<T> &orig)
-      : opts(orig.opts), spopts(orig.spopts), type(orig.type), dim(orig.dim), M(orig.M),
-        nf123(orig.nf123), mstu(orig.mstu), ntransf(orig.ntransf),
-        batchsize(orig.batchsize), iflag(orig.iflag),
+      : opts(orig.opts), spopts(orig.spopts), chosen(orig.chosen), type(orig.type),
+        dim(orig.dim), M(orig.M), nf123(orig.nf123), mstu(orig.mstu),
+        ntransf(orig.ntransf), batchsize(orig.batchsize), iflag(orig.iflag),
         totalnumsubprob(orig.totalnumsubprob), xyz(orig.kxyz), N(orig.N), nf(orig.nf),
         STU(orig.STU), tol(orig.tol), prephase(dethrust(orig.prephase)),
         deconv(dethrust(orig.deconv)), idxnupts(dethrust(orig.idxnupts)),

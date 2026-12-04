@@ -157,11 +157,22 @@ double min_sigma_for_aliasing_error(double tol, int dim, int type, int ns);
 
 double min_sigma_for_deconv_error(double tol, int dim, int ns, double eps_mach);
 
+// The smallest upsampfac at which width ns meets tol: the larger bound above, or +inf.
+double min_sigma_for_tol(double tol, int dim, int type, int ns, double eps_mach);
+
+// check_sigma's test: tol at or above rounding_error of the mode diagonal, and sigma at
+// or above min_sigma_for_tol for width ns.
+bool sigma_meets_tol(double tol, int dim, int type, int ns, double sigma,
+                     double mode_diagonal, double eps_mach);
+
 // Clamp a theoretical kernel width to the width the plan will actually use: clip to
 // [MIN_NSPREAD, MAX_NSPREAD] (widest spreadinterp template compiled),
 // then the float catastrophic-cancellation guard. Shared by setup_spreadinterp() and
 // the upsampfac heuristic so they agree on the width.
 int clamp_kernel_ns(int ns, double upsampfac, int dim, bool is_float);
+
+// The width a plan uses at upsampfac: clamp_kernel_ns of theoretical_kernel_ns.
+int kernel_ns_at_sigma(double tol, int dim, int type, double upsampfac, bool is_float);
 
 void set_kernel_shape_given_ns(finufft_spread_opts &opts, int debug);
 
@@ -211,5 +222,11 @@ BIGINT fine_grid_len(double sigma, double n_modes, int ns);
 std::tuple<BIGINT, double, double> nhg_type3(double sigma, double X, double S, int ns,
                                              BIGINT max_nf);
 double rounding_error(double eps_mach, double mode_diagonal);
+
+template<typename Array> double mode_diagonal(int dim, const Array &n) {
+  double sum = 0.0;
+  for (int idim = 0; idim < dim; ++idim) sum += static_cast<double>(n[idim]) * n[idim];
+  return std::sqrt(sum);
+}
 
 } // namespace finufft::common

@@ -12,6 +12,8 @@ DTYPES = [np.complex64, np.complex128]
 SHAPES = [(16,), (16, 16), (16, 16, 16), (19,), (17, 19), (17, 19, 24)]
 MS = [256, 1024, 4096]
 TOLS = [1e-3, 1e-6]
+# Tightest single-precision tolerance: above the ~1.5e-6 floor at the largest test size.
+TOL_SINGLE = 1e-5
 OUTPUT_ARGS = [False, True]
 CONTIGUOUS = [False, True]
 MODEORDS = [0, 1]
@@ -26,6 +28,8 @@ GPU_METHODS_TYPE1 = [0, 1, 2, 3]
 @pytest.mark.parametrize("modeord", MODEORDS)
 @pytest.mark.parametrize("gpu_method", GPU_METHODS_TYPE1)
 def test_type1(to_gpu, to_cpu, dtype, shape, M, tol, output_arg, modeord, gpu_method):
+    if dtype == np.complex64:
+        tol = max(tol, TOL_SINGLE)
     k, c = utils.type1_problem(dtype, shape, M)
 
     k_gpu = to_gpu(k)
@@ -59,6 +63,8 @@ def test_type1(to_gpu, to_cpu, dtype, shape, M, tol, output_arg, modeord, gpu_me
 @pytest.mark.parametrize("contiguous", CONTIGUOUS)
 @pytest.mark.parametrize("modeord", MODEORDS)
 def test_type2(to_gpu, to_cpu, dtype, shape, M, tol, output_arg, contiguous, modeord):
+    if dtype == np.complex64:
+        tol = max(tol, TOL_SINGLE)
     k, fk = utils.type2_problem(dtype, shape, M)
 
     plan = Plan(2, shape, eps=tol, dtype=dtype, modeord=modeord)
@@ -117,7 +123,8 @@ def test_type3(to_gpu, to_cpu, dtype, dim, n_source_pts, n_target_pts, output_ar
         dtype, dim, n_source_pts, n_target_pts
     )
 
-    plan = Plan(3, dim, dtype=dtype)
+    tol = TOL_SINGLE if dtype == np.complex64 else 1e-6
+    plan = Plan(3, dim, eps=tol, dtype=dtype)
 
     source_pts_gpu = to_gpu(source_pts)
     target_pts_gpu = to_gpu(target_pts)
@@ -136,7 +143,7 @@ def test_type3(to_gpu, to_cpu, dtype, dim, n_source_pts, n_target_pts, output_ar
 
     target_coefs = to_cpu(target_coefs_gpu)
 
-    utils.verify_type3(source_pts, source_coefs, target_pts, target_coefs, 1e-6)
+    utils.verify_type3(source_pts, source_coefs, target_pts, target_coefs, tol)
 
 
 def test_opts(to_gpu, to_cpu, shape=(8, 8, 8), M=32, tol=1e-3):

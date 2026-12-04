@@ -5,7 +5,7 @@ clear
 isign   = +1;     % sign of imaginary unit in exponential
 tol     = 1e-3;   % requested accuracy
 M       = 1e8;    % # pts
-N       = 1e6;    % # of modes; note N*eps('single') limits accuracy
+N       = 1e4;    % # of modes; note N*eps('single') limits accuracy
 type = 1;
 n_modes = [N];    % n_dims inferred from length of this
 ntrans = 1;       % number of transforms (>1: demo many-vector interface)

@@ -1,6 +1,6 @@
 // Plan-method dispatch entry points for spread / interp / their preparation.
 //
-// This TU is pure host C++: it dispatches on opts.gpu_method by calling
+// This TU is pure host C++: it dispatches on chosen.gpu_method by calling
 // other plan member methods. The per-method bodies (which contain
 // __global__ kernels and __device__ helpers) live in the per-method
 // (method, dim) instantiation TUs together with their member-method
@@ -12,7 +12,7 @@
 #include <finufft_errors.h>
 
 template<typename T> void cufinufft_plan_t<T>::indexSort() {
-  switch (opts.gpu_method) {
+  switch (chosen.gpu_method) {
   case 1:
     indexSort_nupts_driven();
     return;
@@ -32,7 +32,7 @@ template<typename T> void cufinufft_plan_t<T>::indexSort() {
 template<typename T>
 void cufinufft_plan_t<T>::spreadSorted(const cuda_complex<T> *c, cuda_complex<T> *fw,
                                        int blksize) const {
-  switch (opts.gpu_method) {
+  switch (chosen.gpu_method) {
   case 1:
     return spread_nupts_driven(c, fw, blksize);
   case 2:
@@ -50,7 +50,7 @@ void cufinufft_plan_t<T>::spreadSorted(const cuda_complex<T> *c, cuda_complex<T>
 template<typename T>
 void cufinufft_plan_t<T>::interpSorted(cuda_complex<T> *c, const cuda_complex<T> *fw,
                                        int blksize) const {
-  switch (opts.gpu_method) {
+  switch (chosen.gpu_method) {
   case 1:
     return interp_nupts_driven(c, fw, blksize);
   case 2:

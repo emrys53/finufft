@@ -19,10 +19,13 @@
 #include <finufft_errors.h>
 #include <thrust/device_vector.h>
 
-cufft_plan::~cufft_plan() {
+cufft_plan::~cufft_plan() { reset(); }
+
+void cufft_plan::reset() {
   if (handle_ != 0) {
     DeviceSwitcher switcher(device_id_);
     cufftDestroy(handle_);
+    handle_ = 0;
   }
 }
 
@@ -35,8 +38,8 @@ template<typename T>
 void cufinufft_plan_t<T>::setup_spreadinterp()
 // Sets this->spopts from this->tol and this->opts.upsampfac. Mirrors CPU
 // FINUFFT_PLAN_T<TF>::setup_spreadinterp() and shares its width, shape and formula
-// rules, so both libraries spread the same kernel. Warns on stderr when tol was
-// clamped up to eps_mach or the width clipped. Throws finufft::exception on hard error.
+// rules. Then chooses the GPU method and bin sizes into this->chosen. Throws
+// finufft::exception on error.
 {
   using namespace finufft::common;
   using namespace finufft::kernel;
@@ -61,23 +64,8 @@ void cufinufft_plan_t<T>::setup_spreadinterp()
   // kernel_definition_lambda knows works: the coefficients are fitted at run time.
   spopts.kerformula       = 8;
 
-  // as in FINUFFT v2.0, allow too-small-eps by truncating to eps_mach...
-  constexpr T EPSILON = std::numeric_limits<T>::epsilon();
-  if (eps < EPSILON) {
-    fprintf(stderr, "[%s]: warning, increasing tol=%.3g to eps_mach=%.3g.\n", __func__,
-            (double)eps, (double)EPSILON);
-    eps = EPSILON;
-  }
-
-  // Width from the aliasing law, then clipped to what is compiled: MAX_NSPREAD<T>,
-  // and the catastrophic-cancellation cap for float at low upsampfac.
-  const int ns_theory = theoretical_kernel_ns((double)eps, dim, type, upsampfac);
-  if (ns_theory > MAX_NSPREAD<T>)
-    fprintf(stderr,
-            "[%s] warning: at upsampfac=%.3g, tol=%.3g would need kernel width ns=%d; "
-            "clipping to max %d.\n",
-            __func__, upsampfac, (double)eps, ns_theory, MAX_NSPREAD<T>);
-  spopts.nspread = clamp_kernel_ns(ns_theory, upsampfac, dim, std::is_same_v<T, float>);
+  spopts.nspread =
+      kernel_ns_at_sigma(eps, dim, type, upsampfac, std::is_same_v<T, float>);
   set_kernel_shape_given_ns(spopts, debug); // selects kernel shape params in spopts
   if (debug)
     printf("[%s] eps=%.3g sigma=%.3g: chose ns=%d beta=%.3g\n", __func__, (double)eps,
@@ -98,6 +86,40 @@ void cufinufft_plan_t<T>::setup_spreadinterp()
         printf("%.14g ", double(horner_coeffs_host[std::size_t(k) * ns + j]));
       printf("\n");
     }
+
+  spopts.spread_direction = type;
+
+  if (opts.debug) {
+    // print the spreader options
+    printf("[cufinufft] spreader options:\n");
+    printf("[cufinufft] nspread: %d\n", spopts.nspread);
+  }
+  /* Automatically set GPU method. */
+  using cufinufft::common::cufinufft_setup_binsize;
+  cufinufft_opts o       = opts; // 0 (auto) is filled in on a copy, opts keeps it
+  const bool auto_method = o.gpu_method == 0;
+  if (auto_method) {
+    // Default to method 2 (SM) for type 1/3, otherwise method 1 (GM).
+    o.gpu_method = (type == 1 || type == 3) ? 2 : 1;
+  }
+  try {
+    cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, mstu.data(), &o);
+  } catch (const std::runtime_error &e) {
+    if (auto_method) {
+      // Auto-selection of SM failed, fall back to GM and try again.
+      o.gpu_method = 1;
+      cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, mstu.data(), &o);
+    } else {
+      // User-specified method failed, or the fallback GM method failed.
+      fprintf(stderr, "%s, method %d\n", e.what(), o.gpu_method);
+      throw finufft::exception(FINUFFT_ERR_INSUFFICIENT_SHMEM);
+    }
+  }
+  THROW_IF_CUDA_ERROR();
+  chosen = {o.gpu_method,
+            {o.gpu_binsizex, o.gpu_binsizey, o.gpu_binsizez},
+            {o.gpu_obinsizex, o.gpu_obinsizey, o.gpu_obinsizez},
+            o.gpu_np};
 }
 template void cufinufft_plan_t<float>::setup_spreadinterp();
 template void cufinufft_plan_t<double>::setup_spreadinterp();
@@ -117,14 +139,13 @@ template std::tuple<std::int64_t, double, double> cufinufft_plan_t<double>::set_
     double, double) const;
 
 template<typename T> void cufinufft_plan_t<T>::allocate_subprob_state() {
-  cuda::std::array<int, 3> binsizes{opts.gpu_binsizex, opts.gpu_binsizey,
-                                    opts.gpu_binsizez};
+  const auto &binsizes = chosen.gpu_binsizes;
   using cufinufft::spreadinterp::get_nbins;
   using cufinufft::spreadinterp::nbins_total;
   // one int64 count feeds the resizes; every downstream bin index is int
   const std::int64_t numbins = nbins_total(get_nbins<3>(nf123, binsizes));
 
-  switch (opts.gpu_method) {
+  switch (chosen.gpu_method) {
   case 1: {
     if (opts.gpu_sort) {
       resize_discard(binsize, numbins);
@@ -143,8 +164,7 @@ template<typename T> void cufinufft_plan_t<T>::allocate_subprob_state() {
       std::cerr << "err: invalid method " << std::endl;
       throw finufft::exception(FINUFFT_ERR_METHOD_NOTVALID);
     }
-    cuda::std::array<int, 3> obinsizes{opts.gpu_obinsizex, opts.gpu_obinsizey,
-                                       opts.gpu_obinsizez};
+    const auto &obinsizes = chosen.gpu_obinsizes;
     int numobins_tot = 1, numbins_tot = 1;
     for (int idim = 0; idim < dim; ++idim) {
       const int numobins = (int)ceil((T)nf123[idim] / obinsizes[idim]);
@@ -173,16 +193,14 @@ template<typename T> void cufinufft_plan_t<T>::allocate_nupts() {
   size_t newsize_sortidx  = 0;
   size_t newsize_idxnupts = 0;
 
-  switch (opts.gpu_method) {
+  switch (chosen.gpu_method) {
   case 1: {
     if (opts.gpu_sort) {
       // bin = nf leaves one bin; do_indexSort then takes the identity path and
       // sortidx is never touched — skip its M-sized allocation.
       using cufinufft::spreadinterp::get_nbins;
       using cufinufft::spreadinterp::nbins_total;
-      const cuda::std::array<int, 3> bs{opts.gpu_binsizex, opts.gpu_binsizey,
-                                        opts.gpu_binsizez};
-      if (nbins_total(get_nbins<3>(nf123, bs)) > 1) newsize_sortidx = M;
+      if (nbins_total(get_nbins<3>(nf123, chosen.gpu_binsizes)) > 1) newsize_sortidx = M;
     }
     newsize_idxnupts = M;
   } break;
@@ -275,6 +293,13 @@ cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, in
       throw finufft::exception(FINUFFT_ERR_BINSIZE_NOTVALID);
     }
 
+  constexpr T eps_mach = std::numeric_limits<T>::epsilon();
+  if (tol < eps_mach) {
+    fprintf(stderr, "[%s] error: requested tol=%.3g is below eps_mach=%.3g.\n", __func__,
+            tol, eps_mach);
+    throw finufft::exception(FINUFFT_ERR_TOL_TOO_SMALL);
+  }
+
   if (!warned_pools && !gpu.memory_pools_supported && opts.gpu_stream != nullptr) {
     fprintf(stderr,
             "[cufinufft] Warning: cudaMallocAsync not supported on this device. Use of "
@@ -297,52 +322,19 @@ cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, in
 
   stream = (cudaStream_t)opts.gpu_stream;
 
-  // simple check to use upsampfac=1.25 if tol is big
-  // FIXME: since cufft is really fast we should use 1.25 only if we run out of vram
-  if (opts.upsampfac == 0.0) {         // indicates auto-choose
-    opts.upsampfac = 2.0;              // default, and need for tol small
-    if (tol >= (T)1E-9 && type == 3) { // the tol sigma=5/4 can reach
-      opts.upsampfac = 1.25;
-    }
-    if (opts.debug) {
-      printf("[cufinufft] upsampfac automatically set to %.3g\n", opts.upsampfac);
-    }
+  // A locked upsampfac is planned now, an auto one in setpts.
+  if (opts.upsampfac != 0.0) {
+    upsamp_locked = true; // user explicitly set upsampfac, don't auto-update
+    if (opts.debug) printf("\t\tuser locked upsampfac=%g\n", opts.upsampfac);
+    setup_spreadinterp();
+    init_grid_kerFT_FFT();
   }
-  /* Setup Spreader */
-  setup_spreadinterp();
+}
 
-  spopts.spread_direction = type;
-
-  if (opts.debug) {
-    // print the spreader options
-    printf("[cufinufft] spreader options:\n");
-    printf("[cufinufft] nspread: %d\n", spopts.nspread);
-  }
-  {
-    /* Automatically set GPU method. */
-    const bool auto_method = opts.gpu_method == 0;
-    if (auto_method) {
-      // Default to method 2 (SM) for type 1/3, otherwise method 1 (GM).
-      opts.gpu_method = (type == 1 || type == 3) ? 2 : 1;
-    }
-    try {
-      cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, mstu.data(), &opts);
-    } catch (const std::runtime_error &e) {
-      if (auto_method) {
-        // Auto-selection of SM failed, fall back to GM and try again.
-        opts.gpu_method = 1;
-        cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, mstu.data(), &opts);
-      } else {
-        // User-specified method failed, or the fallback GM method failed.
-        fprintf(stderr, "%s, method %d\n", e.what(), opts.gpu_method);
-        throw finufft::exception(FINUFFT_ERR_INSUFFICIENT_SHMEM);
-      }
-    }
-    THROW_IF_CUDA_ERROR();
-  }
-
-  // dynamically request the maximum amount of shared memory available
-  // for the spreader
+template<typename T> void cufinufft_plan_t<T>::init_grid_kerFT_FFT() {
+  using namespace cufinufft::common;
+  using namespace finufft::common;
+  fftplan.reset(); // a re-plan replaces it
 
   if (type == 1 || type == 2) {
     // int64: set_nf_type12's ceil(upsampfac*ms) can itself exceed CUFINUFFT_BIGINT
@@ -362,10 +354,8 @@ cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, in
                (long long)nf123_wide[2]);
       }
     } else { // usual NUFFT with fine grid using upsampling
-      std::array<int, 3> obinsize{opts.gpu_obinsizex, opts.gpu_obinsizey,
-                                  opts.gpu_obinsizez};
       for (int idim = 0; idim < dim; ++idim)
-        set_nf_type12(mstu[idim], &nf123_wide[idim], obinsize[idim]);
+        set_nf_type12(mstu[idim], &nf123_wide[idim], chosen.gpu_obinsizes[idim]);
       if (opts.debug)
         printf("[cufinufft] (nf1,nf2,nf3) = (%lld, %lld, %lld)\n",
                (long long)nf123_wide[0], (long long)nf123_wide[1],
@@ -436,6 +426,8 @@ cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, in
     }
   }
 }
+template void cufinufft_plan_t<float>::init_grid_kerFT_FFT();
+template void cufinufft_plan_t<double>::init_grid_kerFT_FFT();
 
 template cufinufft_plan_t<float>::cufinufft_plan_t(int type_, int dim_, const int *nmodes,
                                                    int iflag_, int ntransf_, float tol_,

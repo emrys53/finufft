@@ -47,7 +47,7 @@ int main(void) {
   // 1) make a plan: type 1, 1D, iflag +1, 1 transform
   // docs-start: getting_started-makeplan
   int64_t modes[1] = {N}; // number of modes in each dimension
-  const float tol  = 1e-4f;
+  const float tol  = 1e-3f;
   cufinufftf_plan plan;
   int ier = cufinufftf_makeplan(1, 1, modes, +1, 1, tol, &plan, NULL);
   // docs-end: getting_started-makeplan

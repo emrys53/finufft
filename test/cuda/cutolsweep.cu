@@ -1,5 +1,6 @@
 /* test/cuda/cutolsweep: pass-fail accuracy test for cuFINUFFT that sweeps the full
-   range of tolerances, dims, types, for a set of upsampfacs.
+   range of tolerances, dims, types, at upsampfacs auto (0), 1.25 and 2.0. Tolerances
+   the error model refuses are skipped.
    The GPU counterpart of test/tolsweep.cpp: same problem sizes, same tol ladder,
    same slack factors and error floors, so the two libraries are held to one
    standard. Uses relative L2 error norms against a direct reference evaluation on
@@ -21,6 +22,7 @@
 
 #include <cufinufft.h>
 #include <finufft_common/common.h>
+#include <finufft_errors.h>
 
 #include <thrust/device_vector.h>
 
@@ -95,11 +97,13 @@ template<typename T> int sweep(int verbose, int debug) {
   const int ntols             = std::ceil(std::log(mintol) / std::log(tolstep));
 
   // test set of upsampfacs each with matching error floor for each dim...
-  const int nu                = 2;
-  const double upsampfac[nu]  = {1.25, 2.0};
-  const double floor_f[nu][3] = {{1e-4, 1e-4, 2e-4}, {2e-5, 2e-5, 1e-5}};
-  const double floor_d[nu][3] = {{1e-9, 2e-9, 3e-8}, {3e-14, 3e-14, 3e-14}};
-  const bool singleprec       = std::is_same_v<T, float>;
+  const int nu                = 3;
+  const double upsampfac[nu]  = {0.0, 1.25, 2.0}; // 0 = auto selector, then std sigmas
+  const double floor_f[nu][3] = {
+      {2e-5, 2e-5, 1e-5}, {1e-4, 1e-4, 2e-4}, {2e-5, 2e-5, 1e-5}};
+  const double floor_d[nu][3] = {
+      {3e-14, 3e-14, 3e-14}, {1e-9, 2e-9, 3e-8}, {3e-14, 3e-14, 3e-14}};
+  const bool singleprec = std::is_same_v<T, float>;
 
   cufinufft_opts opts;
   cufinufft_default_opts(&opts);
@@ -128,6 +132,7 @@ template<typename T> int sweep(int verbose, int debug) {
       double worstfac[3] = {0};                 // largest clearance for each type
       double tol         = 1.0;                 // starting (max) tol to test
       int npass[3] = {0}, nfail[3] = {0};       // counts for each type
+      int nrefused[3] = {0};                    // tols the error model refused
       for (int t = 0; t < ntols; ++t) {         // ............... loop over tols
         for (int type = 1; type <= 3; ++type) { // ------------- loop over types
 
@@ -146,6 +151,11 @@ template<typename T> int sweep(int verbose, int debug) {
           }
           const int ier = run_one<T>(type, dim, Nm, isign, tol, opts, M, x, y, z, int(N),
                                      X, Y, Z, c, F);
+          const int ti  = type - 1;               // index for 3-el arrays
+          if (ier == FINUFFT_ERR_TOL_TOO_SMALL) { // refused: nothing to time for error
+            ++nrefused[ti];
+            continue;
+          }
           if (ier) {
             fprintf(stderr, "   cutolsweep: %dD%d tol=%.3g failed! ier=%d\n", dim, type,
                     tol, ier);
@@ -180,7 +190,6 @@ template<typename T> int sweep(int verbose, int debug) {
           else
             relerr = relerrtwonorm<int64_t>(N, Fe, F);
 
-          const int ti          = type - 1; // index for 3-el arrays
           const double flr      = singleprec ? floor_f[u][dim - 1] : floor_d[u][dim - 1];
           const double req      = std::max(flr, tolslack[ti] * tol); // threshold
           const double clearfac = relerr / req; // factor beating req (<=1 ok)
@@ -204,8 +213,8 @@ template<typename T> int sweep(int verbose, int debug) {
 
       if (verbose)
         for (int ti = 0; ti < 3; ++ti)
-          printf("  %dD%d summary: %d pass, %d fail. worstfac=%g\n", dim, ti + 1,
-                 npass[ti], nfail[ti], worstfac[ti]);
+          printf("  %dD%d summary: %d pass, %d fail, %d refused. worstfac=%g\n", dim,
+                 ti + 1, npass[ti], nfail[ti], nrefused[ti], worstfac[ti]);
       nfailtot += nfail[0] + nfail[1] + nfail[2];
     } // ==========================
   } //////////////////////////

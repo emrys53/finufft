@@ -172,10 +172,8 @@ __global__ void spread_3d_block_gather(cufinufft_gpu_data<T> p, const cuda_compl
 
   int maxsubprobsize = p.opts.gpu_maxsubprobsize;
 
-  cuda::std::array<int, 3> obin_size{p.opts.gpu_obinsizex, p.opts.gpu_obinsizey,
-                                     p.opts.gpu_obinsizez};
-  cuda::std::array<int, 3> bin_size{p.opts.gpu_binsizex, p.opts.gpu_binsizey,
-                                    p.opts.gpu_binsizez};
+  cuda::std::array<int, 3> obin_size = p.chosen.gpu_obinsizes;
+  cuda::std::array<int, 3> bin_size  = p.chosen.gpu_binsizes;
   cuda::std::array<int, ndim> nobin;
   for (size_t idim = 0; idim < ndim; ++idim)
     nobin[idim] = ceil((T)p.nf123[idim] / obin_size[idim]);
@@ -272,8 +270,9 @@ void spread_blockgather_3d_launch(const cufinufft_plan_t<T> &d_plan,
                                   const cuda_complex<T> *c, cuda_complex<T> *fw,
                                   int blksize) {
   if constexpr (ndim == 3) {
-    size_t sharedplanorysize = d_plan.opts.gpu_obinsizex * d_plan.opts.gpu_obinsizey *
-                               d_plan.opts.gpu_obinsizez * sizeof(cuda_complex<T>);
+    const auto &obin_size = d_plan.chosen.gpu_obinsizes;
+    size_t sharedplanorysize =
+        obin_size[0] * obin_size[1] * obin_size[2] * sizeof(cuda_complex<T>);
     if (sharedplanorysize > 49152) {
       std::cerr << "[spread_blockgather_3d_launch] error: not enough shared memory"
                 << std::endl;
@@ -316,8 +315,7 @@ template<typename T> void do_indexSort_blockgather_3d(cufinufft_plan_t<T> &p) {
   int M              = p.M;
 
   int maxsubprobsize                  = p.opts.gpu_maxsubprobsize;
-  cuda::std::array<int, 3> o_bin_size = {p.opts.gpu_obinsizex, p.opts.gpu_obinsizey,
-                                         p.opts.gpu_obinsizez};
+  cuda::std::array<int, 3> o_bin_size = p.chosen.gpu_obinsizes;
 
   if (p.nf123[0] % o_bin_size[0] != 0 || p.nf123[1] % o_bin_size[1] != 0 ||
       p.nf123[2] % o_bin_size[2] != 0) {
@@ -334,8 +332,7 @@ template<typename T> void do_indexSort_blockgather_3d(cufinufft_plan_t<T> &p) {
   for (int idim = 0; idim < ndim; ++idim)
     numobins[idim] = ceil((T)p.nf123[idim] / o_bin_size[idim]);
 
-  cuda::std::array<int, 3> bin_size = {p.opts.gpu_binsizex, p.opts.gpu_binsizey,
-                                       p.opts.gpu_binsizez};
+  cuda::std::array<int, 3> bin_size = p.chosen.gpu_binsizes;
   if (o_bin_size[0] % bin_size[0] != 0 || o_bin_size[1] % bin_size[1] != 0 ||
       o_bin_size[2] % bin_size[2] != 0) {
     std::cerr << "[indexSort_blockgather_3d] error:\n";

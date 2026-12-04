@@ -25,6 +25,43 @@
 #include <thrust/transform.h>
 #include <thrust/tuple.h>
 
+template<typename T> void cufinufft_plan_t<T>::check_sigma(double mode_diagonal) const {
+  using namespace finufft::common;
+  constexpr double eps_mach = std::numeric_limits<T>::epsilon();
+  const double sigma        = spopts.upsampfac;
+  const double eps_round    = rounding_error(eps_mach, mode_diagonal);
+  const int ns              = spopts.nspread;
+  const double sigma_min =
+      finufft::kernel::min_sigma_for_tol(tol, dim, type, ns, eps_mach);
+  if (finufft::kernel::sigma_meets_tol(tol, dim, type, ns, sigma, mode_diagonal,
+                                       eps_mach))
+    return;
+  if (tol < eps_round)
+    fprintf(stderr, "%s error: tol=%.3g is below cond#-limited achievable error %.2g\n",
+            __func__, tol, eps_round);
+  else
+    fprintf(stderr,
+            "%s error: upsampfac=%.3g at ns=%d cannot meet tol=%.3g; needs %.3g\n",
+            __func__, sigma, ns, tol, sigma_min);
+  throw finufft::exception(FINUFFT_ERR_TOL_TOO_SMALL);
+}
+template void cufinufft_plan_t<float>::check_sigma(double) const;
+template void cufinufft_plan_t<double>::check_sigma(double) const;
+
+// Auto upsampfac: chooses it for nj points. False if upsampfac is locked or the choice
+// did not change.
+template<typename T> bool cufinufft_plan_t<T>::choose_upsampfac(int nj) {
+  if (upsamp_locked) return false;
+  const double upsampfac = best_sigma_for_tol(nj);
+  if (upsampfac == opts.upsampfac) return false;
+  opts.upsampfac = upsampfac;
+  if (opts.debug)
+    printf("[setpts] selected best upsampfac=%.3g (nj=%d)\n", opts.upsampfac, nj);
+  return true;
+}
+template bool cufinufft_plan_t<float>::choose_upsampfac(int);
+template bool cufinufft_plan_t<double>::choose_upsampfac(int);
+
 template<typename T>
 void cufinufft_plan_t<T>::setpts_type12(int M_, const T *d_kx, const T *d_ky,
                                         const T *d_kz)
@@ -89,6 +126,12 @@ void cufinufft_plan_t<T>::setpts(int nj, const T *d_kx, const T *d_ky, const T *
   DeviceSwitcher switcher(opts.gpu_device_id);
   // type 1 and type 2 setpts
   if (type == 1 || type == 2) {
+    // If upsampfac is not locked by user (auto mode), choose or update it now.
+    const bool replan = choose_upsampfac(nj);
+    if (replan) setup_spreadinterp();
+    // before any grid or cuFFT plan is built
+    check_sigma(finufft::common::mode_diagonal(dim, mstu));
+    if (replan) init_grid_kerFT_FFT();
     return setpts_type12(nj, d_kx, d_ky, d_kz);
   }
   // type 3 setpts
@@ -149,6 +192,14 @@ void cufinufft_plan_t<T>::setpts(int nj, const T *d_kx, const T *d_ky, const T *
     } else {
       type3_params.S[idim] = type3_params.D[idim] = 0;
     }
+  }
+  // Release the old inner plan first: its memory is then free for the choice below and
+  // for the arrays allocated before the new inner plan.
+  t2_plan.reset();
+  // Choose the auto upsampfac now; set_nhg_type3 uses it.
+  if (choose_upsampfac(M)) setup_spreadinterp();
+  // No check_sigma here: the inner type 2's setpts checks its upsampfac.
+  for (int idim = 0; idim < dim; ++idim) {
     const auto [nfnf, hh, gamgam] = set_nhg_type3(type3_params.S[idim], type3_params.X[idim]);
     nf123_wide[idim]              = nfnf;
     type3_params.h[idim]          = hh;
@@ -330,16 +381,20 @@ void cufinufft_plan_t<T>::setpts(int nj, const T *d_kx, const T *d_ky, const T *
     cufinufft_opts t2opts       = opts;
     t2opts.gpu_spreadinterponly = 0;
     t2opts.gpu_method           = 0;
+    t2opts.gpu_binsizex         = chosen.gpu_binsizes[0]; // inner plan keeps these bins
+    t2opts.gpu_binsizey         = chosen.gpu_binsizes[1];
+    t2opts.gpu_binsizez         = chosen.gpu_binsizes[2];
     // The outer plan owns the batch decision; the inner type 2 must process each batch
     // in one go rather than subdividing it again (it would need an fw buffer per
     // sub-batch, and the outer spread already materialized the whole batch).
     t2opts.gpu_maxbatchsize = batchsize;
-    // Release the old inner plan before allocating the new one to
-    // avoid holding both in memory at the same time, which could be wasteful.
-    t2_plan.reset();
-    t2_plan = std::make_unique<cufinufft_plan_t<T>>(2, dim, t2modes, iflag, batchsize,
-                                                    tol, t2opts);
-    t2_plan->setpts_type12(N, STU[0], STU[1], STU[2]);
+    // auto: the inner type 2 gets its own upsampfac; a user's upsampfac serves both
+    if (!upsamp_locked) t2opts.upsampfac = inner_upsampfac();
+    auto guard = std::make_unique<cufinufft_plan_t<T>>(2, dim, t2modes, iflag, batchsize,
+                                                       tol, t2opts);
+    // if setpts throws, t2_plan stays null
+    guard->setpts(N, STU[0], STU[1], STU[2], 0, nullptr, nullptr, nullptr);
+    t2_plan = std::move(guard);
     if (t2_plan->spopts.spread_direction != 2) {
       fprintf(stderr, "[%s] inner t2 plan cufinufft_setpts_12 wrong direction\n",
               __func__);

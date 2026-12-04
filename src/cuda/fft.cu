@@ -180,7 +180,7 @@ void cufinufft_plan_t<T>::set_nf_type12(CUFINUFFT_BIGINT ms, std::int64_t *nf,
   if (*nf < 2 * spopts.nspread) *nf = 2 * spopts.nspread; // otherwise spread fails
   if (*nf < MAX_NF) {                                     // otherwise will fail anyway
     if (bs & 1) bs *= 2; // make sure that bs is even
-    *nf = finufft::common::next235(*nf, opts.gpu_method == 4 ? bs : 2);
+    *nf = finufft::common::next235(*nf, chosen.gpu_method == 4 ? bs : 2);
   }
 }
 template void cufinufft_plan_t<float>::set_nf_type12(CUFINUFFT_BIGINT, std::int64_t *,
